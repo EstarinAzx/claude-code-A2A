@@ -496,6 +496,52 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 self.assertIn(["respawn", "546015dc"], argv_list)
                 self.assertFalse(any(a[:1] == ["--bg"] for a in argv_list))
 
+    def test_respawn_waits_for_live_status_after_pid(self) -> None:
+        sid = "85dec08b-f27e-4630-8d2a-c30aa754790e"
+        self.write_spec("relay-race", "peer", session_id=sid)
+        self.write_transcript(
+            sid,
+            read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+        )
+        dead_row = {
+            "id": "85dec08b",
+            "cwd": self.resolved_root(),
+            "kind": "background",
+            "startedAt": 1797366078733,
+            "sessionId": sid,
+            "name": "relay-race-peer",
+            "state": "stopped",
+        }
+        pid_without_status_row = {**dead_row, "pid": 23824}
+        self.set_stub_state(
+            rows=[dead_row],
+            respawn_plan={
+                "85dec08b": {
+                    "pid": 23824,
+                    "status": "idle",
+                    "agents_queue": [[pid_without_status_row]],
+                }
+            },
+        )
+
+        proc = self.run_peer(["ensure", "relay-race", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(
+            records,
+            [
+                {
+                    "name": "relay-race-peer",
+                    "id": "85dec08b",
+                    "pid": 23824,
+                    "action": "respawned",
+                    "mode": "bypassPermissions",
+                }
+            ],
+        )
+        agents_calls = [c["argv"] for c in self.get_stub_calls() if c["argv"][:1] == ["agents"]]
+        self.assertEqual(len(agents_calls), 3)
+
     def test_status_command_read_only_exit_codes(self) -> None:
         sid = "cc669807-8e93-48ea-ac08-d537d4f53a46"
         self.write_spec("relay-st", "advisor", session_id=sid)
@@ -1238,6 +1284,280 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.assertEqual(records[0]["action"], "rm_failed")
         self.assertIn("unpushed commits", proc.stderr)
         self.assertFalse(spec_worker.parent.exists())
+
+
+
+class TestSkillDocAndLiveHelpers(unittest.TestCase):
+    def test_skill_md_spec_example_parses_with_peer_parse_spec(self) -> None:
+        import importlib.util
+        import re
+
+        skill_path = REPO_ROOT / "SKILL.md"
+        self.assertTrue(skill_path.is_file(), "SKILL.md must exist at repo root")
+        skill_text = skill_path.read_text(encoding="utf-8")
+
+        blocks = re.findall(r"```[a-zA-Z0-9_-]*\r?\n(.*?)```", skill_text, flags=re.DOTALL)
+        spec_blocks = [b for b in blocks if b.lstrip().startswith("---") and "model:" in b]
+        self.assertEqual(
+            len(spec_blocks),
+            1,
+            f"Expected exactly 1 peer spec example block in SKILL.md, found {len(spec_blocks)}",
+        )
+
+        spec_loader = importlib.util.spec_from_file_location("peer_mod", PEER_PY)
+        assert spec_loader and spec_loader.loader
+        peer_mod = importlib.util.module_from_spec(spec_loader)
+        sys.modules["peer_mod"] = peer_mod
+        spec_loader.loader.exec_module(peer_mod)
+
+        with tempfile.TemporaryDirectory(prefix="a2a_skill_spec_") as td:
+            spec_file = Path(td) / "advisor.md"
+            spec_file.write_text(spec_blocks[0], encoding="utf-8")
+            parsed = peer_mod.parse_spec("sample-run", spec_file)
+
+        self.assertEqual(parsed.name, "sample-run-advisor")
+        self.assertEqual(parsed.model, "haiku")
+        self.assertEqual(parsed.binary, "claude")
+        self.assertEqual(parsed.agent, "a2a-peer")
+        self.assertEqual(parsed.effort, "low")
+        self.assertEqual(parsed.extra_args, ["--exact-context"])
+        self.assertIsNone(parsed.session_id)
+
+    def _load_run_live(self) -> Any:
+        import importlib.util
+
+        live_path = REPO_ROOT / "tests" / "live" / "run_live.py"
+        spec = importlib.util.spec_from_file_location("run_live_mod", live_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["run_live_mod"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_verify_post_respawn_tool_shapes_enforcement(self) -> None:
+        mod = self._load_run_live()
+        ro_shape = {
+            "type": "api-request-shape",
+            "shapeHash": "hash_ro",
+            "shape": {"tools": [{"name": "Read"}, {"name": "Grep"}, {"name": "SendMessage"}]},
+        }
+        rw_shape = {
+            "type": "api-request-shape",
+            "shapeHash": "hash_rw",
+            "shape": {"tools": [{"name": "Read"}, {"name": "Write"}, {"name": "Bash"}]},
+        }
+
+        # Valid post-respawn request referencing pre-respawn read-only shape
+        ok = mod.verify_post_respawn_tool_shapes(
+            [ro_shape, {"type": "api-request", "shapeHash": "hash_ro"}],
+            start_index=1,
+        )
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["post_respawn_request_count"], 1)
+        self.assertEqual(ok["shape_hashes"], ["hash_ro"])
+
+        # Zero post-respawn api-request entries -> fail
+        empty = mod.verify_post_respawn_tool_shapes(
+            [ro_shape, {"type": "api-request", "shapeHash": "hash_ro"}],
+            start_index=2,
+        )
+        self.assertFalse(empty["passed"])
+        self.assertEqual(empty["post_respawn_request_count"], 0)
+
+        # Forbidden write tool in post-respawn shape -> fail
+        bad = mod.verify_post_respawn_tool_shapes(
+            [ro_shape, rw_shape, {"type": "api-request", "shapeHash": "hash_rw"}],
+            start_index=2,
+        )
+        self.assertFalse(bad["passed"])
+        self.assertEqual(bad["forbidden_tools_in_shapes"][0]["forbidden_tools"], ["Bash", "Write"])
+
+        # Unresolved shapeHash -> fail
+        missing = mod.verify_post_respawn_tool_shapes(
+            [ro_shape, {"type": "api-request", "shapeHash": "hash_unknown"}],
+            start_index=1,
+        )
+        self.assertFalse(missing["passed"])
+        self.assertEqual(missing["unresolved_hashes"], ["hash_unknown"])
+
+    def test_detect_send_pause_ignores_non_sendmessage_results(self) -> None:
+        mod = self._load_run_live()
+        entries_read_only = [
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [{"type": "tool_use", "id": "tu_read", "name": "Read", "input": {}}]
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_read",
+                            "content": "If SendMessage returns Not delivered, stop.",
+                        }
+                    ]
+                },
+            },
+        ]
+        count, pause = mod.detect_send_pause(entries_read_only)
+        self.assertEqual(count, 0)
+        self.assertIsNone(pause)
+
+        entries_send_fail = [
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "tu_send", "name": "SendMessage", "input": {}}
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_send",
+                            "content": "Not delivered: send paused",
+                        }
+                    ]
+                },
+            },
+        ]
+        count2, pause2 = mod.detect_send_pause(entries_send_fail)
+        self.assertEqual(count2, 1)
+        assert pause2 is not None
+        self.assertEqual(pause2["source"], "tool_result")
+
+    def test_verify_dead_peer_recovery_ladder(self) -> None:
+        mod = self._load_run_live()
+        peer_name = "demo-c5c-peer"
+        run = "demo-c5c"
+        nonce = "MEM-C5C-ABCD1234"
+
+        def make_entries(status_result: str, *, extra_q2b: bool = False, include_q2: bool = False):
+            entries = [
+                {"type": "user", "message": {"content": "pre-stop turn"}},
+                {"type": "system", "subtype": "scheduled_task_fire", "prompt": "CHECK_Q2_STATUS"},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu_st",
+                            "name": "Bash",
+                            "input": {"command": f"python peer.py status {peer_name} --root /tmp"},
+                        }]
+                    },
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "tu_st",
+                            "is_error": "Exit code 4" in status_result,
+                            "content": status_result,
+                        }]
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu_en",
+                            "name": "Bash",
+                            "input": {"command": f"python peer.py ensure {run} --root /tmp --wait 60"},
+                        }]
+                    },
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "tu_en",
+                            "is_error": False,
+                            "content": '{"name": "demo-c5c-peer", "action": "respawned", "pid": 9999}',
+                        }]
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu_q2b",
+                            "name": "SendMessage",
+                            "input": {"to": peer_name, "message": "REQUEST Q2B: repeat", "notify_when_idle": True},
+                        }]
+                    },
+                },
+            ]
+            if extra_q2b:
+                entries.append({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu_q2b_2",
+                            "name": "SendMessage",
+                            "input": {"to": peer_name, "message": "REQUEST Q2B: duplicate"},
+                        }]
+                    },
+                })
+            if include_q2:
+                entries.append({
+                    "type": "user",
+                    "message": {
+                        "content": f'<cross-session-message from="a" from-name="{peer_name}">RESULT Q2: {nonce}</cross-session-message>'
+                    },
+                })
+            entries.append({
+                "type": "user",
+                "message": {
+                    "content": f'<cross-session-message from="a" from-name="{peer_name}">RESULT Q2B: {nonce}</cross-session-message>'
+                },
+            })
+            return entries
+
+        # Direct exit code 4 (is_error=True) passes and distinguishes original Q2
+        res_direct = mod.verify_dead_peer_recovery(
+            make_entries('Exit code 4\n{"name": "demo-c5c-peer", "pid": null, "status": "stopped"}'),
+            start_index=1, peer_name=peer_name, run=run, nonce_mem=nonce,
+        )
+        self.assertTrue(res_direct["passed"])
+        self.assertFalse(res_direct["original_q2_answered"])
+
+        # Shell wrapper EXIT=4 also passes and records original Q2 if it arrives too
+        res_wrapped = mod.verify_dead_peer_recovery(
+            make_entries('{"name": "demo-c5c-peer", "pid": null}\nEXIT=4', include_q2=True),
+            start_index=1, peer_name=peer_name, run=run, nonce_mem=nonce,
+        )
+        self.assertTrue(res_wrapped["passed"])
+        self.assertTrue(res_wrapped["original_q2_answered"])
+        self.assertTrue(res_wrapped["original_q2_has_nonce"])
+
+        # Duplicate Q2B send fails
+        res_dup = mod.verify_dead_peer_recovery(
+            make_entries('Exit code 4\n{"name": "demo-c5c-peer", "pid": null}', extra_q2b=True),
+            start_index=1, peer_name=peer_name, run=run, nonce_mem=nonce,
+        )
+        self.assertFalse(res_dup["passed"])
+        self.assertFalse(res_dup["exactly_one_q2b_after_ensure"])
+
+        # Wrong exit code (exit 0) fails
+        res_alive = mod.verify_dead_peer_recovery(
+            make_entries('{"name": "demo-c5c-peer", "pid": 1234, "status": "busy"}'),
+            start_index=1, peer_name=peer_name, run=run, nonce_mem=nonce,
+        )
+        self.assertFalse(res_alive["passed"])
+        self.assertFalse(res_alive["status_exit4_ok"])
 
 
 if __name__ == "__main__":

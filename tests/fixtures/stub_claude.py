@@ -61,7 +61,13 @@ def main() -> int:
     state = load_state(state_file)
 
     if argv[:1] == ["agents"]:
-        print(json.dumps(state.get("rows", [])))
+        queue = state.get("agents_queue")
+        if queue:
+            rows = queue.pop(0)
+            save_state(state_file, state)
+            print(json.dumps(rows))
+        else:
+            print(json.dumps(state.get("rows", [])))
         return 0
 
     if argv[:1] == ["--bg"]:
@@ -131,6 +137,8 @@ def main() -> int:
                 elif "append_transcript_lines" in plan:
                     append_transcript(row["cwd"], row["sessionId"], plan["append_transcript_lines"])
                 break
+        if "agents_queue" in plan:
+            state["agents_queue"] = list(plan["agents_queue"])
         save_state(state_file, state)
         return 0
 

@@ -29,6 +29,7 @@ UNSAFE_CHARS = frozenset('"%!^&|<>\r\n')
 ALLOWED_BINARIES = frozenset({"claude", "claude-wisp"})
 ALLOWED_AGENTS = frozenset({"a2a-peer", "none"})
 ALLOWED_EXTRA_ARGS = frozenset({"--exact-context"})
+LIVE_ROW_STATUSES = frozenset({"idle", "busy", "waiting"})
 
 TOOL_RESTRICTION_LOST_PHRASE = "tool restrictions no longer apply"
 EXPECTED_PERMISSION_MODE = "bypassPermissions"
@@ -495,7 +496,7 @@ def wait_for_live_row(
     while True:
         rows = matching_peer_rows(list_agents(root), name, root)
         for row in rows:
-            if not row_has_pid(row):
+            if not row_has_pid(row) or row.get("status") not in LIVE_ROW_STATUSES:
                 continue
             if expected_id is not None:
                 if row_matches_session_id(row, expected_id):
@@ -508,7 +509,10 @@ def wait_for_live_row(
         if remaining <= 0:
             break
         time.sleep(min(interval, remaining))
-    raise PeerError(f"Timed out waiting for peer {name} to obtain a pid", EXIT_ERROR)
+    raise PeerError(
+        f"Timed out waiting for peer {name} to obtain a pid and status in (idle, busy, waiting)",
+        EXIT_ERROR,
+    )
 
 
 def confirm_permission_mode(name: str, mode: str | None) -> str:
