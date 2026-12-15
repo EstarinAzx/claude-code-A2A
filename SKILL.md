@@ -34,7 +34,7 @@ Always pass `--root <project_root>` on every `peer.py` call (relay legs in workt
 
 | Command | Behavior | Exit codes (`peer.py` constants) |
 | --- | --- | --- |
-| `python peer.py ensure <run> --root <root>` | Run right before every `REQUEST`. Judges liveness strictly by `pid`: spawns if no row, reuses `pid` + `idle`/`busy`, respawns (keeping memory) if no `pid`, errors on two live rows. Fail-closed: refuses if `a2a-peer.md` is missing; replaces if transcript logs `"tool restrictions no longer apply"` or if a `claude-wisp` respawn drops `customEndpoint`. | `0` ok; `1` binary resolution, `claude` CLI/spawn/respawn/stop/rm failure, unexpected status, or `--wait` timeout (pid / `permission-mode`); `2` bad args/name/path/spec, missing spec dir/files, missing `a2a-peer.md`, permission-mode mismatch, or duplicate live row; `3` `waiting` on human; `5` untrusted workspace |
+| `python peer.py ensure <run> --root <root>` | Run right before every `REQUEST`. Judges liveness strictly by `pid`: spawns if no row, reuses `pid` + `idle`/`busy`, respawns (keeping memory) if no `pid`, errors on two live rows. Fail-closed: refuses if `a2a-peer.md` is missing; replaces if transcript logs `"tool restrictions no longer apply"` or if a `claude-wisp` respawn drops `customEndpoint`. | `0` ok; `1` binary resolution, `claude` CLI/spawn/respawn/stop/rm failure, unexpected status, or `--wait` timeout (`pid` + `idle`/`busy`/`waiting` status, or `permission-mode`); `2` bad args/name/path/spec, missing spec dir/files, missing `a2a-peer.md`, permission-mode mismatch, or duplicate live row; `3` `waiting` on human; `5` untrusted workspace |
 | `python peer.py status <run>-<role> --root <root>` | Read-only health check. Prints JSON (`name`, `id`, `pid`, `status`, `mode`). | `0` live (`idle`/`busy`); `1` binary resolution, `claude agents` failure, or unexpected live status; `2` bad args/name/path/spec, duplicate live row, or permission-mode mismatch; `3` `waiting` on human; `4` missing, dead (no `pid`), or `a2a-peer` lost tool restrictions |
 | `python peer.py stop <run> --root <root> [--remove]` | Stops every peer in `<run>`. Add `--remove` to also `claude rm` rows and delete `.claude/peers/<run>/`. | `0` ok (`claude rm` refusal logs a warning and emits `action: "rm_failed"`, still exits `0`); `1` binary resolution, `claude agents` failure, or `claude stop` failure; `2` bad args/run/role name or `--root` path |
 
@@ -67,7 +67,8 @@ When woken without `RESULT Q<n>`, check `peer.py status <name> --root <root>` fi
       4. `python peer.py ensure <run> --root <root>`, then re-ask once more.
       - **Warning:** never use `peer.py stop <run> --remove` to replace one peer — it removes every peer's row in `<run>` and deletes the whole `.claude/peers/<run>/` spec folder.
    4. If still unanswered, hand off to the caller's failure path.
-4. **Caller send pause (`Not delivered` on send)** — relay rotates to a fresh leg; vibe halts as `blocked`.
+4. **Transient startup (`exit 1` with `Unexpected status None` from `ensure` or `status`)** — the row has a `pid` without a status yet, such as right after a supervisor auto-restart. Wait ~15 s and re-run the same command once; a second exit `1` hands off to the caller's failure path.
+5. **Caller send pause (`Not delivered` on send)** — relay rotates to a fresh leg; vibe halts as `blocked`.
 
 ## Permissions, held messages, and file-editing peers
 
