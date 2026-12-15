@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+"""Manage persistent named Claude Code background peers (native A2A kit)."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_WAITING = 3
+EXIT_MISSING = 4
+EXIT_UNTRUSTED = 5
+
+NAME_PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+FULL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,126}$")
+UNSAFE_CHARS = frozenset('"%!^&|<>\r\n')
+
+ALLOWED_BINARIES = frozenset({"claude", "claude-wisp"})
+ALLOWED_AGENTS = frozenset({"a2a-peer", "none"})
+ALLOWED_EXTRA_ARGS = frozenset({"--exact-context"})
+
+TOOL_RESTRICTION_LOST_PHRASE = "tool restrictions no longer apply"
+EXPECTED_PERMISSION_MODE = "bypassPermissions"
+EXPECTED_WISP_PROVIDER = "customEndpoint"
+
+
+class PeerError(Exception):
+    """Structured error carrying a CLI exit code."""
+
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR) -> None:
+        super().__init__(message)
+        self.message = message
+        self.exit_code = exit_code
+
+
+@dataclasses.dataclass
+class PeerSpec:
+    run: str
+    role: str
+    name: str
+    path: Path
+    model: str
+    effort: str | None
+    binary: str
+    extra_args: list[str]
+    agent: str
+    session_id: str | None
+
+
+def validate_safe_text(value: str, label: str) -> None:
+    for ch in value:
+        if ch in UNSAFE_CHARS:
+            raise PeerError(
+                f"Unsafe character {ch!r} in {label}: {value!r}",
+                EXIT_USAGE,
+            )
+
+
+def validate_name_part(part: str, label: str) -> None:
+    if not NAME_PART_RE.fullmatch(part):
+        raise PeerError(
+            f"Invalid {label} {part!r}: must match {NAME_PART_RE.pattern}",
+            EXIT_USAGE,
+        )
+
+
+def validate_full_name(name: str) -> None:
+    if not FULL_NAME_RE.fullmatch(name):
+        raise PeerError(
+            f"Invalid peer name {name!r}: must match {FULL_NAME_RE.pattern}",
+            EXIT_USAGE,
+        )
+
+
+def normalize_root(root_arg: str) -> Path:
+    if not root_arg or not root_arg.strip():
+        raise PeerError("--root must be a non-empty path", EXIT_USAGE)
+    validate_safe_text(root_arg, "--root")
+    resolved = Path(os.path.realpath(os.path.abspath(root_arg)))
+    validate_safe_text(str(resolved), "--root")
+    return resolved
+
+
+def same_path(a: str | Path | None, b: str | Path | None) -> bool:
+    if not a or not b:
+        return False
+    norm_a = os.path.normcase(os.path.realpath(os.path.abspath(str(a))))
+    norm_b = os.path.normcase(os.path.realpath(os.path.abspath(str(b))))
+    return norm_a == norm_b
+
+
+def claude_home_dir() -> Path:
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".claude"
+
+
+def cwd_to_slug(cwd: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def has_a2a_peer_agent(root: Path) -> bool:
+    project_agent = root / ".claude" / "agents" / "a2a-peer.md"
+    user_agent = claude_home_dir() / "agents" / "a2a-peer.md"
+    return project_agent.is_file() or user_agent.is_file()
+
+
+def parse_frontmatter(text: str, spec_path: Path) -> dict[str, str]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise PeerError(
+            f"Spec {spec_path} is missing opening '---' frontmatter delimiter",
+            EXIT_USAGE,
+        )
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise PeerError(
+            f"Spec {spec_path} is missing closing '---' frontmatter delimiter",
+            EXIT_USAGE,
+        )
+
+    fields: dict[str, str] = {}
+    for line_no, raw in enumerate(lines[1:end_idx], start=2):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in raw:
+            raise PeerError(
+                f"Invalid frontmatter line {line_no} in {spec_path}: {raw!r}",
+                EXIT_USAGE,
+            )
+        key, value = raw.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            raise PeerError(
+                f"Empty frontmatter key on line {line_no} in {spec_path}",
+                EXIT_USAGE,
+            )
+        fields[key] = value
+    return fields
+
+
+def parse_spec(run: str, spec_path: Path) -> PeerSpec:
+    validate_name_part(run, "run")
+    role = spec_path.stem
+    validate_name_part(role, "role")
+    resolved_spec = Path(os.path.realpath(os.path.abspath(str(spec_path))))
+    validate_safe_text(str(resolved_spec), "spec path")
+
+    text = resolved_spec.read_text(encoding="utf-8-sig")
+    fields = parse_frontmatter(text, resolved_spec)
+
+    model = fields.get("model", "").strip()
+    if not model:
+        raise PeerError(f"Spec {resolved_spec} is missing required field 'model'", EXIT_USAGE)
+    validate_safe_text(model, "model")
+
+    effort_raw = fields.get("effort", "").strip()
+    effort: str | None = None
+    if effort_raw and effort_raw.lower() != "none":
+        validate_safe_text(effort_raw, "effort")
+        effort = effort_raw
+
+    binary = fields.get("binary", "").strip()
+    if binary not in ALLOWED_BINARIES:
+        raise PeerError(
+            f"Spec {resolved_spec} has invalid binary {binary!r}: expected one of {sorted(ALLOWED_BINARIES)}",
+            EXIT_USAGE,
+        )
+
+    agent = fields.get("agent", "").strip()
+    if agent not in ALLOWED_AGENTS:
+        raise PeerError(
+            f"Spec {resolved_spec} has invalid agent {agent!r}: expected one of {sorted(ALLOWED_AGENTS)}",
+            EXIT_USAGE,
+        )
+
+    extra_raw = fields.get("extra_args", "").strip()
+    extra_args: list[str] = []
+    if extra_raw:
+        for token in extra_raw.split():
+            if token not in ALLOWED_EXTRA_ARGS:
+                raise PeerError(
+                    f"Spec {resolved_spec} has disallowed extra_args token {token!r}: only {sorted(ALLOWED_EXTRA_ARGS)} allowed",
+                    EXIT_USAGE,
+                )
+            if token not in extra_args:
+                extra_args.append(token)
+
+    session_raw = fields.get("session_id", "").strip()
+    session_id: str | None = None
+    if session_raw:
+        validate_safe_text(session_raw, "session_id")
+        session_id = session_raw
+
+    return PeerSpec(
+        run=run,
+        role=role,
+        name=f"{run}-{role}",
+        path=resolved_spec,
+        model=model,
+        effort=effort,
+        binary=binary,
+        extra_args=extra_args,
+        agent=agent,
+        session_id=session_id,
+    )
+
+
+def write_spec_session_id(spec_path: Path, session_id: str) -> None:
+    validate_safe_text(session_id, "session_id")
+    raw_text = spec_path.read_text(encoding="utf-8-sig")
+    newline = "\r\n" if "\r\n" in raw_text else "\n"
+    lines = raw_text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise PeerError(f"Spec {spec_path} has invalid frontmatter", EXIT_USAGE)
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise PeerError(f"Spec {spec_path} has unclosed frontmatter", EXIT_USAGE)
+
+    replaced = False
+    for idx in range(1, end_idx):
+        stripped = lines[idx].strip()
+        if stripped.startswith("session_id:"):
+            lines[idx] = f"session_id: {session_id}"
+            replaced = True
+            break
+    if not replaced:
+        lines.insert(end_idx, f"session_id: {session_id}")
+
+    trailing_newline = raw_text.endswith(("\n", "\r"))
+    updated = newline.join(lines) + (newline if trailing_newline else "")
+    spec_path.write_text(updated, encoding="utf-8")
+
+
+def resolve_binary(logical_name: str) -> str:
+    if logical_name == "claude-wisp":
+        candidate = (
+            os.environ.get("A2A_CLAUDE_WISP_BIN")
+            or os.environ.get("A2A_CLAUDE_BIN")
+            or "claude-wisp"
+        )
+    else:
+        candidate = os.environ.get("A2A_CLAUDE_BIN") or "claude"
+
+    resolved = shutil.which(candidate)
+    if resolved:
+        return resolved
+    if os.path.isfile(candidate):
+        return os.path.abspath(candidate)
+    raise PeerError(f"Could not resolve binary {candidate!r} for {logical_name!r}", EXIT_ERROR)
+
+
+def run_claude(
+    logical_name: str,
+    args: list[str],
+    root: Path,
+) -> subprocess.CompletedProcess[str]:
+    binary = resolve_binary(logical_name)
+    cmd = [sys.executable, binary, *args] if binary.lower().endswith(".py") else [binary, *args]
+    env = dict(os.environ)
+    env["A2A_LOGICAL_BINARY"] = logical_name
+    return subprocess.run(
+        cmd,
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
+
+
+def list_agents(root: Path) -> list[dict[str, Any]]:
+    proc = run_claude("claude", ["agents", "--json", "--all"], root)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise PeerError(f"claude agents --json --all failed: {detail}", EXIT_ERROR)
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise PeerError(f"Invalid JSON from claude agents --json --all: {exc}", EXIT_ERROR) from exc
+    if not isinstance(data, list):
+        raise PeerError("Expected JSON array from claude agents --json --all", EXIT_ERROR)
+    return [row for row in data if isinstance(row, dict)]
+
+
+def row_id(row: dict[str, Any]) -> str:
+    value = row.get("id") or row.get("sessionId") or ""
+    return str(value)
+
+
+def row_has_pid(row: dict[str, Any]) -> bool:
+    pid = row.get("pid")
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def row_matches_session_id(row: dict[str, Any], session_id: str) -> bool:
+    candidates = {str(v) for v in (row.get("id"), row.get("sessionId")) if v}
+    return session_id in candidates
+
+
+def matching_peer_rows(rows: list[dict[str, Any]], name: str, root: Path) -> list[dict[str, Any]]:
+    result = []
+    for row in rows:
+        if row.get("kind", "background") != "background":
+            continue
+        if row.get("name") == name and same_path(row.get("cwd"), root):
+            result.append(row)
+    return result
+
+
+def find_transcript(root: Path, row: dict[str, Any]) -> Path | None:
+    session_id = row.get("sessionId") or row.get("id")
+    if not session_id:
+        return None
+    projects_dir = claude_home_dir() / "projects"
+    if not projects_dir.is_dir():
+        return None
+
+    candidate_cwds: list[str] = []
+    for candidate in (row.get("cwd"), str(root)):
+        if candidate and str(candidate) not in candidate_cwds:
+            candidate_cwds.append(str(candidate))
+
+    filename = f"{session_id}.jsonl"
+    for cwd in candidate_cwds:
+        direct = projects_dir / cwd_to_slug(cwd) / filename
+        if direct.is_file():
+            return direct
+
+    lowered_slugs = {cwd_to_slug(cwd).lower() for cwd in candidate_cwds}
+    for entry in projects_dir.iterdir():
+        if entry.is_dir() and entry.name.lower() in lowered_slugs:
+            candidate_file = entry / filename
+            if candidate_file.is_file():
+                return candidate_file
+    return None
+
+
+@dataclasses.dataclass
+class TranscriptInfo:
+    last_permission_mode: str | None
+    last_api_route_provider: str | None
+    tool_restrictions_lost: bool
+
+
+def inspect_transcript(transcript_path: Path) -> TranscriptInfo:
+    raw = transcript_path.read_text(encoding="utf-8", errors="replace")
+    tool_restrictions_lost = TOOL_RESTRICTION_LOST_PHRASE in raw.lower()
+    last_permission_mode: str | None = None
+    last_api_route_provider: str | None = None
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        entry_type = entry.get("type")
+        if entry_type == "permission-mode":
+            mode = entry.get("permissionMode")
+            if isinstance(mode, str) and mode:
+                last_permission_mode = mode
+        elif entry_type == "api-request-route":
+            provider = entry.get("provider")
+            if isinstance(provider, str) and provider:
+                last_api_route_provider = provider
+
+    return TranscriptInfo(
+        last_permission_mode=last_permission_mode,
+        last_api_route_provider=last_api_route_provider,
+        tool_restrictions_lost=tool_restrictions_lost,
+    )
+
+
+def poll_interval_seconds() -> float:
+    raw = os.environ.get("A2A_POLL_INTERVAL")
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 0.1
+
+
+def wait_for_transcript_info(
+    root: Path,
+    row: dict[str, Any],
+    deadline: float,
+    require_permission_mode: bool = True,
+) -> TranscriptInfo:
+    interval = poll_interval_seconds()
+    last_info: TranscriptInfo | None = None
+    while True:
+        transcript = find_transcript(root, row)
+        if transcript is not None:
+            info = inspect_transcript(transcript)
+            last_info = info
+            if not require_permission_mode or info.last_permission_mode is not None:
+                return info
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+
+    if last_info is not None and not require_permission_mode:
+        return last_info
+    raise PeerError(
+        f"Timed out waiting for permission-mode entry in transcript for {row.get('name') or row_id(row)}",
+        EXIT_ERROR,
+    )
+
+
+def parse_spawned_id(output: str) -> str | None:
+    match = re.search(
+        r"backgrounded\s*(?:[\u00b7|:\-]\s*)?([0-9a-fA-F][0-9a-fA-F0-9-]*)",
+        output,
+    )
+    return match.group(1) if match else None
+
+
+def build_spawn_argv(spec: PeerSpec) -> list[str]:
+    prompt = f"You are {spec.name}. Read and follow {spec.path}."
+    validate_safe_text(prompt, "spawn prompt")
+    argv = ["--bg"]
+    for extra in spec.extra_args:
+        argv.append(extra)
+    argv.extend(
+        [
+            "--dangerously-skip-permissions",
+            "--name",
+            spec.name,
+            "--model",
+            spec.model,
+        ]
+    )
+    if spec.effort:
+        argv.extend(["--effort", spec.effort])
+    if spec.agent == "a2a-peer":
+        argv.extend(["--agent", "a2a-peer"])
+    argv.append(prompt)
+    return argv
+
+
+def stop_peer_row(root: Path, target_id: str) -> None:
+    proc = run_claude("claude", ["stop", target_id], root)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise PeerError(f"claude stop {target_id} failed: {detail}", EXIT_ERROR)
+
+
+def remove_peer_row(root: Path, target_id: str) -> subprocess.CompletedProcess[str]:
+    return run_claude("claude", ["rm", target_id], root)
+
+
+def wait_for_live_row(
+    root: Path,
+    name: str,
+    deadline: float,
+    *,
+    expected_id: str | None = None,
+    excluded_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    interval = poll_interval_seconds()
+    excluded = excluded_ids or set()
+    while True:
+        rows = matching_peer_rows(list_agents(root), name, root)
+        for row in rows:
+            if not row_has_pid(row):
+                continue
+            if expected_id is not None:
+                if row_matches_session_id(row, expected_id):
+                    return row
+            else:
+                row_ids = {str(v) for v in (row.get("id"), row.get("sessionId")) if v}
+                if row_ids and not (row_ids & excluded):
+                    return row
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+    raise PeerError(f"Timed out waiting for peer {name} to obtain a pid", EXIT_ERROR)
+
+
+def confirm_permission_mode(name: str, mode: str | None) -> str:
+    if mode != EXPECTED_PERMISSION_MODE:
+        raise PeerError(
+            f"Peer {name} has permission mode {mode!r}, expected {EXPECTED_PERMISSION_MODE!r}",
+            EXIT_USAGE,
+        )
+    return mode
+
+
+def spawn_fresh_peer(
+    spec: PeerSpec,
+    root: Path,
+    excluded_ids: set[str],
+    wait_seconds: float,
+    action_label: str = "spawned",
+) -> dict[str, Any]:
+    proc = run_claude(spec.binary, build_spawn_argv(spec), root)
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if "workspace not trusted" in combined.lower():
+        raise PeerError(
+            f"Workspace not trusted. Run 'claude' in {root} once and accept the trust prompt, then retry.",
+            EXIT_UNTRUSTED,
+        )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise PeerError(f"Failed to spawn {spec.name}: {detail}", EXIT_ERROR)
+
+    spawned_id = parse_spawned_id(combined)
+    deadline = time.monotonic() + wait_seconds
+    live_row = wait_for_live_row(
+        root,
+        spec.name,
+        deadline,
+        expected_id=spawned_id,
+        excluded_ids=excluded_ids,
+    )
+
+    pinned_id = str(live_row.get("sessionId") or live_row.get("id"))
+    write_spec_session_id(spec.path, pinned_id)
+    spec.session_id = pinned_id
+
+    status = live_row.get("status")
+    if status == "waiting":
+        waiting_for = live_row.get("waitingFor") or "unknown"
+        raise PeerError(f"needs a human: {waiting_for}", EXIT_WAITING)
+    if status not in ("idle", "busy"):
+        raise PeerError(
+            f"Unexpected status {status!r} for live peer {spec.name}",
+            EXIT_ERROR,
+        )
+
+    info = wait_for_transcript_info(root, live_row, deadline, require_permission_mode=True)
+    mode = confirm_permission_mode(spec.name, info.last_permission_mode)
+    return {
+        "name": spec.name,
+        "id": row_id(live_row),
+        "pid": live_row["pid"],
+        "action": action_label,
+        "mode": mode,
+    }
+
+
+def collect_ids(rows: list[dict[str, Any]]) -> set[str]:
+    ids: set[str] = set()
+    for row in rows:
+        for key in ("id", "sessionId"):
+            val = row.get(key)
+            if val:
+                ids.add(str(val))
+    return ids
+
+
+def ensure_spec(
+    spec: PeerSpec,
+    root: Path,
+    rows: list[dict[str, Any]],
+    wait_seconds: float,
+) -> list[dict[str, Any]]:
+    matched = matching_peer_rows(rows, spec.name, root)
+    if spec.session_id:
+        target_rows = [r for r in matched if row_matches_session_id(r, spec.session_id)]
+        other_rows = [r for r in matched if not row_matches_session_id(r, spec.session_id)]
+    else:
+        target_rows = []
+        other_rows = matched
+
+    live_others = [r for r in other_rows if row_has_pid(r)]
+    live_targets = [r for r in target_rows if row_has_pid(r)]
+    if live_others or len(live_targets) > 1:
+        raise PeerError(
+            f"Ambiguous live duplicate for peer {spec.name} in {root}",
+            EXIT_USAGE,
+        )
+
+    emitted: list[dict[str, Any]] = [
+        {
+            "name": spec.name,
+            "id": row_id(other),
+            "pid": None,
+            "action": "leftover",
+            "mode": None,
+        }
+        for other in other_rows
+    ]
+
+    if not target_rows:
+        record = spawn_fresh_peer(
+            spec,
+            root,
+            collect_ids(matched),
+            wait_seconds,
+            action_label="spawned",
+        )
+        emitted.append(record)
+        return emitted
+
+    target = target_rows[0]
+    target_id = row_id(target)
+
+    if row_has_pid(target):
+        status = target.get("status")
+        if status == "waiting":
+            waiting_for = target.get("waitingFor") or "unknown"
+            raise PeerError(f"needs a human: {waiting_for}", EXIT_WAITING)
+        if status not in ("idle", "busy"):
+            raise PeerError(
+                f"Unexpected status {status!r} for live peer {spec.name}",
+                EXIT_ERROR,
+            )
+
+        deadline = time.monotonic() + wait_seconds
+        info = wait_for_transcript_info(root, target, deadline, require_permission_mode=True)
+        if spec.agent == "a2a-peer" and info.tool_restrictions_lost:
+            stop_peer_row(root, target_id)
+            rm_proc = remove_peer_row(root, target_id)
+            if rm_proc.returncode != 0:
+                detail = (rm_proc.stderr or rm_proc.stdout).strip()
+                raise PeerError(f"claude rm {target_id} failed: {detail}", EXIT_ERROR)
+            record = spawn_fresh_peer(
+                spec,
+                root,
+                collect_ids(matched),
+                wait_seconds,
+                action_label="replaced",
+            )
+            emitted.append(record)
+            return emitted
+
+        mode = confirm_permission_mode(spec.name, info.last_permission_mode)
+        emitted.append(
+            {
+                "name": spec.name,
+                "id": target_id,
+                "pid": target["pid"],
+                "action": "reused",
+                "mode": mode,
+            }
+        )
+        return emitted
+
+    # Target exists without a pid (done, stopped, blocked, failed, etc.) -> respawn.
+    respawn_proc = run_claude("claude", ["respawn", target_id], root)
+    if respawn_proc.returncode != 0:
+        detail = (respawn_proc.stderr or respawn_proc.stdout).strip()
+        raise PeerError(f"claude respawn {target_id} failed: {detail}", EXIT_ERROR)
+
+    deadline = time.monotonic() + wait_seconds
+    respawned_row = wait_for_live_row(
+        root,
+        spec.name,
+        deadline,
+        expected_id=spec.session_id,
+    )
+    respawned_id = row_id(respawned_row)
+    status = respawned_row.get("status")
+    if status == "waiting":
+        waiting_for = respawned_row.get("waitingFor") or "unknown"
+        raise PeerError(f"needs a human: {waiting_for}", EXIT_WAITING)
+    if status not in ("idle", "busy"):
+        raise PeerError(
+            f"Unexpected status {status!r} for respawned peer {spec.name}",
+            EXIT_ERROR,
+        )
+
+    info = wait_for_transcript_info(root, respawned_row, deadline, require_permission_mode=True)
+
+    if spec.agent == "a2a-peer" and info.tool_restrictions_lost:
+        stop_peer_row(root, respawned_id)
+        rm_proc = remove_peer_row(root, respawned_id)
+        if rm_proc.returncode != 0:
+            detail = (rm_proc.stderr or rm_proc.stdout).strip()
+            raise PeerError(f"claude rm {respawned_id} failed: {detail}", EXIT_ERROR)
+        record = spawn_fresh_peer(
+            spec,
+            root,
+            collect_ids(matched),
+            wait_seconds,
+            action_label="replaced",
+        )
+        emitted.append(record)
+        return emitted
+
+    if spec.binary == "claude-wisp" and info.last_api_route_provider != EXPECTED_WISP_PROVIDER:
+        stop_peer_row(root, respawned_id)
+        record = spawn_fresh_peer(
+            spec,
+            root,
+            collect_ids(matched),
+            wait_seconds,
+            action_label="replaced",
+        )
+        emitted.append(record)
+        return emitted
+
+    mode = confirm_permission_mode(spec.name, info.last_permission_mode)
+    emitted.append(
+        {
+            "name": spec.name,
+            "id": respawned_id,
+            "pid": respawned_row["pid"],
+            "action": "respawned",
+            "mode": mode,
+        }
+    )
+    return emitted
+
+
+def load_run_specs(run: str, root: Path) -> list[PeerSpec]:
+    validate_name_part(run, "run")
+    run_dir = root / ".claude" / "peers" / run
+    if not run_dir.is_dir():
+        raise PeerError(f"Peer spec directory not found: {run_dir}", EXIT_USAGE)
+    spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
+    if not spec_paths:
+        raise PeerError(f"No peer spec files found in {run_dir}", EXIT_USAGE)
+    specs = [parse_spec(run, p) for p in spec_paths]
+    for spec in specs:
+        if spec.agent == "a2a-peer" and not has_a2a_peer_agent(root):
+            raise PeerError(
+                f"Refusing to start or respawn {spec.name}: a2a-peer.md not found in "
+                f"{root / '.claude' / 'agents'} or {claude_home_dir() / 'agents'}",
+                EXIT_USAGE,
+            )
+    return specs
+
+
+def find_spec_for_name(name: str, root: Path) -> PeerSpec | None:
+    peers_dir = root / ".claude" / "peers"
+    if not peers_dir.is_dir():
+        return None
+    for run_dir in sorted(peers_dir.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        run = run_dir.name
+        if not NAME_PART_RE.fullmatch(run):
+            continue
+        prefix = f"{run}-"
+        if not name.startswith(prefix):
+            continue
+        role = name[len(prefix) :]
+        if not NAME_PART_RE.fullmatch(role):
+            continue
+        candidate = run_dir / f"{role}.md"
+        if candidate.is_file():
+            return parse_spec(run, candidate)
+    return None
+
+
+def cmd_ensure(args: argparse.Namespace) -> int:
+    root = normalize_root(args.root)
+    if args.wait < 0:
+        raise PeerError("--wait must be non-negative", EXIT_USAGE)
+    specs = load_run_specs(args.run, root)
+    rows = list_agents(root)
+    for spec in specs:
+        records = ensure_spec(spec, root, rows, float(args.wait))
+        for rec in records:
+            print(json.dumps(rec))
+        # Refresh agent list if more specs follow and we mutated state.
+        if len(specs) > 1 and any(r["action"] in ("spawned", "respawned", "replaced") for r in records):
+            rows = list_agents(root)
+    return EXIT_OK
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = normalize_root(args.root)
+    validate_full_name(args.name)
+    spec = find_spec_for_name(args.name, root)
+    rows = list_agents(root)
+    matched = matching_peer_rows(rows, args.name, root)
+
+    if spec is not None and spec.session_id:
+        target_rows = [r for r in matched if row_matches_session_id(r, spec.session_id)]
+        other_rows = [r for r in matched if not row_matches_session_id(r, spec.session_id)]
+    elif spec is not None:
+        # Spec without session_id: any live row is an ambiguous duplicate; dead rows are leftovers.
+        target_rows = []
+        other_rows = matched
+    else:
+        target_rows = matched
+        other_rows = []
+
+    live_others = [r for r in other_rows if row_has_pid(r)]
+    live_targets = [r for r in target_rows if row_has_pid(r)]
+    if live_others or len(live_targets) > 1:
+        raise PeerError(
+            f"Ambiguous live duplicate for peer {args.name} in {root}",
+            EXIT_USAGE,
+        )
+
+    if not live_targets:
+        dead_row = target_rows[0] if target_rows else None
+        state = (dead_row.get("state") or "dead") if dead_row else "missing"
+        print(
+            json.dumps(
+                {
+                    "name": args.name,
+                    "id": row_id(dead_row) if dead_row else None,
+                    "pid": None,
+                    "status": state,
+                    "mode": None,
+                }
+            )
+        )
+        return EXIT_MISSING
+
+    target = live_targets[0]
+    status = target.get("status")
+    if status == "waiting":
+        waiting_for = target.get("waitingFor") or "unknown"
+        print(
+            json.dumps(
+                {
+                    "name": args.name,
+                    "id": row_id(target),
+                    "pid": target["pid"],
+                    "status": "waiting",
+                    "waitingFor": waiting_for,
+                    "mode": None,
+                }
+            )
+        )
+        print(f"needs a human: {waiting_for}", file=sys.stderr)
+        return EXIT_WAITING
+
+    if status not in ("idle", "busy"):
+        raise PeerError(
+            f"Unexpected status {status!r} for live peer {args.name}",
+            EXIT_ERROR,
+        )
+
+    transcript = find_transcript(root, target)
+    mode: str | None = None
+    if transcript is not None:
+        info = inspect_transcript(transcript)
+        mode = info.last_permission_mode
+        if spec is not None and spec.agent == "a2a-peer" and info.tool_restrictions_lost:
+            print(
+                f"Peer {args.name} lost tool restrictions and must be replaced",
+                file=sys.stderr,
+            )
+            return EXIT_MISSING
+        if mode is not None and mode != EXPECTED_PERMISSION_MODE:
+            raise PeerError(
+                f"Peer {args.name} has permission mode {mode!r}, expected {EXPECTED_PERMISSION_MODE!r}",
+                EXIT_USAGE,
+            )
+
+    print(
+        json.dumps(
+            {
+                "name": args.name,
+                "id": row_id(target),
+                "pid": target["pid"],
+                "status": status,
+                "mode": mode,
+            }
+        )
+    )
+    return EXIT_OK
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    root = normalize_root(args.root)
+    validate_name_part(args.run, "run")
+    run_dir = root / ".claude" / "peers" / args.run
+    if not run_dir.is_dir():
+        return EXIT_OK
+
+    spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
+    exact_names: set[str] = set()
+    for p in spec_paths:
+        validate_name_part(p.stem, "role")
+        exact_names.add(f"{args.run}-{p.stem}")
+
+    rows = list_agents(root)
+    for row in rows:
+        if row.get("kind", "background") != "background":
+            continue
+        name = row.get("name")
+        if name not in exact_names or not same_path(row.get("cwd"), root):
+            continue
+        tid = row_id(row)
+        was_live = row_has_pid(row)
+        if was_live:
+            stop_peer_row(root, tid)
+
+        if args.remove:
+            rm_proc = remove_peer_row(root, tid)
+            if rm_proc.returncode != 0:
+                detail = (rm_proc.stderr or rm_proc.stdout).strip()
+                print(
+                    f"Warning: claude rm {tid} refused/failed: {detail}",
+                    file=sys.stderr,
+                )
+                action = "rm_failed"
+            else:
+                action = "removed"
+        else:
+            action = "stopped" if was_live else "already_stopped"
+
+        print(
+            json.dumps(
+                {
+                    "name": name,
+                    "id": tid,
+                    "pid": row.get("pid") if was_live else None,
+                    "action": action,
+                    "mode": None,
+                }
+            )
+        )
+
+    if args.remove:
+        shutil.rmtree(run_dir)
+
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="peer.py",
+        description="Manage persistent named Claude Code background peers.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ensure = sub.add_parser("ensure", help="Ensure all peers for a run are live.")
+    p_ensure.add_argument("run", help="Run slug (folder name under .claude/peers/)")
+    p_ensure.add_argument("--root", required=True, help="Project root directory")
+    p_ensure.add_argument(
+        "--wait",
+        type=float,
+        default=60.0,
+        help="Seconds to wait for pid and transcript confirmation (default: 60)",
+    )
+    p_ensure.set_defaults(func=cmd_ensure)
+
+    p_status = sub.add_parser("status", help="Inspect a single peer without modifying it.")
+    p_status.add_argument("name", help="Exact peer name (<run>-<role>)")
+    p_status.add_argument("--root", required=True, help="Project root directory")
+    p_status.set_defaults(func=cmd_status)
+
+    p_stop = sub.add_parser("stop", help="Stop (and optionally remove) peers for a run.")
+    p_stop.add_argument("run", help="Run slug (folder name under .claude/peers/)")
+    p_stop.add_argument("--root", required=True, help="Project root directory")
+    p_stop.add_argument(
+        "--remove",
+        action="store_true",
+        help="Also run claude rm on each peer and delete the run's spec folder",
+    )
+    p_stop.set_defaults(func=cmd_stop)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+        return int(args.func(args))
+    except PeerError as exc:
+        print(exc.message, file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

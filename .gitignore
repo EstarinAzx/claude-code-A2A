@@ -1,0 +1,6 @@
+# Local orchestration state (vibe, relay, settings): carries local paths and agent IDs, never published
+.claude/
+.context/
+
+__pycache__/
+*.pyc
