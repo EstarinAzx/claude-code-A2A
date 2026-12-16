@@ -14,7 +14,7 @@ Persistent named background peers over Claude Code's native `--bg` runtime and `
 
 ## Peer specs and `peer.py`
 
-Write one Markdown spec per peer at `<project_root>/.claude/peers/<run>/<role>.md`. Its peer name is `<run>-<role>`.
+Write one Markdown spec per peer at `<project_root>/.claude/peers/<run>/<role>.md`. Its peer name is `<run>-<role>`. `<role>` uses only `a-z` and `0-9` (no `-`), so every peer name splits into one run and one role.
 
 ```markdown
 ---

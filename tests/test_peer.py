@@ -1285,6 +1285,86 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.assertIn("unpushed commits", proc.stderr)
         self.assertFalse(spec_worker.parent.exists())
 
+    def test_restriction_phrase_in_conversation_content_does_not_replace_peer(self) -> None:
+        # Review M1: a peer that reads or is sent the phrase must keep running with its memory.
+        sid = "cc669807-8e93-48ea-ac08-d537d4f53a46"
+        self.write_spec("relay-read", "advisor", session_id=sid)
+        phrase = "the agent's tool restrictions no longer apply"
+        self.write_transcript(
+            sid,
+            read_fixture_lines("transcript_bypass_anthropic.jsonl")
+            + [
+                json.dumps({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": f"peer.py: {phrase}"}]}}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": f"SKILL.md says {phrase}."}]}}),
+            ],
+        )
+        row = {
+            "id": "cc669807",
+            "sessionId": sid,
+            "name": "relay-read-advisor",
+            "kind": "background",
+            "cwd": self.resolved_root(),
+            "pid": 31001,
+            "status": "busy",
+        }
+        self.set_stub_state(rows=[row])
+        proc = self.run_peer(["ensure", "relay-read", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.parse_json_lines(proc.stdout)[0]["action"], "reused")
+        self.assertEqual([c["argv"] for c in self.get_stub_calls()], [["agents", "--json", "--all"]])
+
+        proc = self.run_peer(["status", "relay-read-advisor", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_spawn_wait_timeout_pins_session_so_next_ensure_reuses(self) -> None:
+        # Review M2: a slow start must not leave a live, unpinned peer that every later ensure calls a duplicate.
+        sid = "abcd1234-0000-4000-8000-000000000001"
+        spec = self.write_spec("relay-slow", "advisor")
+        self.set_stub_state(
+            rows=[],
+            spawn_plan=[{"id": "abcd1234", "sessionId": sid, "pid": None, "status": None}],
+        )
+        proc = self.run_peer(["ensure", "relay-slow", "--root", str(self.root), "--wait", "0.5"])
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("session_id: abcd1234", spec.read_text(encoding="utf-8"))
+
+        # The peer comes up healthy after the timeout.
+        self.write_transcript(sid, read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(rows=[{
+            "id": "abcd1234",
+            "sessionId": sid,
+            "name": "relay-slow-advisor",
+            "kind": "background",
+            "cwd": self.resolved_root(),
+            "pid": 31002,
+            "status": "idle",
+        }])
+        proc = self.run_peer(["ensure", "relay-slow", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.parse_json_lines(proc.stdout)[0]["action"], "reused")
+
+    def test_hyphenated_role_is_refused_so_peer_names_stay_unambiguous(self) -> None:
+        # Review M3: run "a" + role "b-c" and run "a-b" + role "c" would both be "a-b-c".
+        self.write_spec("a", "b-c")
+        self.write_spec("a-b", "c")
+        self.set_stub_state(rows=[{
+            "id": "abc00001",
+            "sessionId": "abc00001-0000-4000-8000-000000000001",
+            "name": "a-b-c",
+            "kind": "background",
+            "cwd": self.resolved_root(),
+            "pid": 31003,
+            "status": "busy",
+        }])
+        for cmd in (["ensure", "a"], ["stop", "a", "--remove"]):
+            with self.subTest(cmd=cmd):
+                proc = self.run_peer([*cmd, "--root", str(self.root)])
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertEqual(self.get_stub_calls(), [])
+        self.assertTrue((self.root / ".claude" / "peers" / "a-b" / "c.md").exists())
+
 
 
 class TestSkillDocAndLiveHelpers(unittest.TestCase):

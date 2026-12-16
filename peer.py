@@ -23,6 +23,8 @@ EXIT_MISSING = 4
 EXIT_UNTRUSTED = 5
 
 NAME_PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+# Roles carry no "-", so "<run>-<role>" splits one way only: run "a" + role "b-c" can't collide with run "a-b" + role "c".
+ROLE_RE = re.compile(r"^[a-z0-9]{1,63}$")
 FULL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,126}$")
 UNSAFE_CHARS = frozenset('"%!^&|<>\r\n')
 
@@ -69,9 +71,10 @@ def validate_safe_text(value: str, label: str) -> None:
 
 
 def validate_name_part(part: str, label: str) -> None:
-    if not NAME_PART_RE.fullmatch(part):
+    pattern = ROLE_RE if label == "role" else NAME_PART_RE
+    if not pattern.fullmatch(part):
         raise PeerError(
-            f"Invalid {label} {part!r}: must match {NAME_PART_RE.pattern}",
+            f"Invalid {label} {part!r}: must match {pattern.pattern}",
             EXIT_USAGE,
         )
 
@@ -370,7 +373,7 @@ class TranscriptInfo:
 
 def inspect_transcript(transcript_path: Path) -> TranscriptInfo:
     raw = transcript_path.read_text(encoding="utf-8", errors="replace")
-    tool_restrictions_lost = TOOL_RESTRICTION_LOST_PHRASE in raw.lower()
+    tool_restrictions_lost = False
     last_permission_mode: str | None = None
     last_api_route_provider: str | None = None
 
@@ -393,6 +396,11 @@ def inspect_transcript(transcript_path: Path) -> TranscriptInfo:
             provider = entry.get("provider")
             if isinstance(provider, str) and provider:
                 last_api_route_provider = provider
+        elif entry_type == "system" and TOOL_RESTRICTION_LOST_PHRASE in str(entry.get("content", "")).lower():
+            # Only the harness's own entry counts; a peer that reads or is sent the phrase keeps its memory.
+            # shortcut: matches the assumed warning shape (type "system"); no real warning has been captured
+            # yet, so narrow this to its exact shape once one is.
+            tool_restrictions_lost = True
 
     return TranscriptInfo(
         last_permission_mode=last_permission_mode,
@@ -543,6 +551,10 @@ def spawn_fresh_peer(
         raise PeerError(f"Failed to spawn {spec.name}: {detail}", EXIT_ERROR)
 
     spawned_id = parse_spawned_id(combined)
+    if spawned_id:
+        # Pin before waiting: a start slower than --wait must not leave a live, unpinned peer.
+        write_spec_session_id(spec.path, spawned_id)
+        spec.session_id = spawned_id
     deadline = time.monotonic() + wait_seconds
     live_row = wait_for_live_row(
         root,
@@ -775,7 +787,7 @@ def find_spec_for_name(name: str, root: Path) -> PeerSpec | None:
         if not name.startswith(prefix):
             continue
         role = name[len(prefix) :]
-        if not NAME_PART_RE.fullmatch(role):
+        if not ROLE_RE.fullmatch(role):
             continue
         candidate = run_dir / f"{role}.md"
         if candidate.is_file():
