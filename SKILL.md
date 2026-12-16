@@ -59,7 +59,7 @@ On exit `5` (untrusted workspace), stop and ask the user to run `claude` interac
 | `python board.py <run> --root <root> --leg <k> --done "<note>"` | Leg k has settled: notes what it did, and takes older legs off the list if they're idle and ask nothing. Their conversations stay. |
 
 - For the user: Enter on the progress row opens the same tree, Ctrl+Z leaves it, and Ctrl+S in `claude agents` groups the list by project from then on.
-- It is a display. When it exits `1`, carry on with the work. Decide nothing from `.claude/relay/<run>.legs.jsonl`.
+- It is a display: when it fails, carry on with the work. Decide nothing from `.claude/relay/<run>.legs.jsonl`.
 
 ## REQUEST / RESULT contract
 
