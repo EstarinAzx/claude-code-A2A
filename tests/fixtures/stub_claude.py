@@ -77,6 +77,9 @@ def main() -> int:
         return 0
 
     if argv[:1] == ["--bg"] and "--exec" in argv:
+        if state.get("exec_fail"):
+            print(state["exec_fail"], file=sys.stderr)
+            return 1
         # A shell row as 2.1.348 lists it: a state, and neither pid nor status.
         number = len(state.setdefault("rows", [])) + 1
         state["rows"].append({

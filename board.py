@@ -51,12 +51,23 @@ QUIET_LIMIT = 12 * 3600  # seconds without a change after which the progress row
 LAST_NOTE_WAIT = 120  # relay marks the run stopped before its last leg leaves its note
 
 
+def state_path(root: Path, name: str) -> Path:
+    """Relay's state file for this run: docs/relay/ for new runs, .claude/relay/ for older ones."""
+    new = root / "docs" / "relay" / f"{name}.md"
+    old = root / ".claude" / "relay" / f"{name}.md"
+    if new.is_file() and old.is_file():
+        if read_fields(new).get("stop") == "true" and read_fields(old).get("stop") != "true":
+            return old
+        return new
+    return old if old.is_file() else new
+
+
 class Run:
     def __init__(self, root: Path, name: str) -> None:
         self.root, self.name = root, name
         self.label = run_label(root, name)
-        self.state_file = root / ".claude" / "relay" / f"{name}.md"
-        self.history_file = root / ".claude" / "relay" / f"{name}.legs.jsonl"
+        self.state_file = state_path(root, name)
+        self.history_file = self.state_file.parent / f"{name}.legs.jsonl"
         self.specs = root / ".claude" / "peers" / name
 
 
@@ -72,7 +83,7 @@ def read_fields(path: Path) -> dict[str, str]:
 def read_history(run: Run) -> list[dict[str, Any]]:
     """One entry per leg and session, in the order they started. For display only: nothing is decided from it."""
     try:
-        lines = run.history_file.read_text(encoding="utf-8").splitlines()
+        lines = run.history_file.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     entries: dict[tuple[int, str], dict[str, Any]] = {}
@@ -82,6 +93,8 @@ def read_history(run: Run) -> list[dict[str, Any]]:
             key = (int(item["leg"]), str(item["session"]))
         except (ValueError, KeyError, TypeError):
             continue
+        if "started" in item:  # closed, then picked up again in the same chat
+            entries.pop(key, None)
         entries.setdefault(key, {}).update(item)
     return list(entries.values())
 
@@ -94,7 +107,7 @@ def add_history(run: Run, **item: Any) -> None:
 
 def one_line(text: str) -> str:
     """Notes are shown in the user's terminal: no line breaks, control or direction characters, and not long."""
-    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f​-‏ -‮⁦-⁩]", " ", text).split())[:160].strip()
+    return " ".join(re.sub("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]", " ", text).split())[:160].strip()
 
 
 def duration(entry: dict[str, Any]) -> str:
@@ -106,9 +119,9 @@ def duration(entry: dict[str, Any]) -> str:
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h {minutes % 60:02d}m"
 
 
-def describe(run: Run, legs_shown: int | None = None) -> tuple[list[str], str]:
+def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | None = None) -> tuple[list[str], str]:
     """The run as a tree, and the one line that sums it up. Reads relay's files and never lists sessions."""
-    state, history = read_fields(run.state_file), read_history(run)
+    state, history = (read_fields(run.state_file) if state is None else state), read_history(run)
     stopped = state.get("stop") == "true"
     number = int(state["leg"]) if state.get("leg", "").isdigit() else max((e["leg"] for e in history), default=0)
     current = None
@@ -119,7 +132,7 @@ def describe(run: Run, legs_shown: int | None = None) -> tuple[list[str], str]:
 
     items: list[tuple[str, str]] = []
     if number and not stopped:
-        when = time.strftime("running since %H:%M", time.localtime(current["started"])) if current else "starting"
+        when = time.strftime("started %Y-%m-%d %H:%M", time.localtime(current["started"])) if current else "starting"
         items.append((f"leg{number}", when))
     for spec in sorted(run.specs.glob("*.md")):
         fields = read_fields(spec)
@@ -166,15 +179,20 @@ def in_project(row: dict[str, Any], root: Path) -> bool:
 
 
 def leg_rows(run: Run, rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
-    """This run's legs in this project. The label in front is for people; a renamed folder must not hide a leg."""
+    """This run's legs in this project. A root reached through a junction can carry another prefix; worktrees need this run's label."""
     wanted = re.compile(rf"[^/]+/{re.escape(run.name)}/leg(\d+)")
     found = ((row, wanted.fullmatch(str(row.get("name")))) for row in rows if in_project(row, run.root))
-    return [(row, int(match[1])) for row, match in found if match]
+    own = run.label + "/"  # another run's root can be a worktree of this one
+    return [(row, int(m[1])) for row, m in found if m and (m[0].startswith(own) or same_path(row["cwd"], run.root))]
 
 
 def start_progress_row(run: Run, rows: list[dict[str, Any]]) -> None:
-    wanted = re.compile(rf"[^/]+/{re.escape(run.name)}")
-    mine = [row for row in rows if in_project(row, run.root) and wanted.fullmatch(str(row.get("name")))]
+    mine = [
+        row for row in rows
+        if row.get("kind", "background") == "background"
+        and row.get("name") == run.label
+        and same_path(row.get("cwd"), run.root)
+    ]
     if any(row.get("state") not in SETTLED for row in mine):
         return
     for row in mine:
@@ -187,16 +205,22 @@ def start_progress_row(run: Run, rows: list[dict[str, Any]]) -> None:
 
 def leg_starts(run: Run, leg: int) -> None:
     history, session = read_history(run), own_session(run, leg)
-    if leg == 1 and any("did" in entry for entry in history):  # a new run on a used name
+    if leg == 1 and any(entry["leg"] > 1 or entry.get("over") for entry in history):  # a new run on a used name
         run.history_file.unlink()
         history = []
-    if not any((e["leg"], e["session"]) == (leg, session) for e in history):
+    if not any((e["leg"], e["session"]) == (leg, session) and "did" not in e for e in history):
         add_history(run, leg=leg, session=session, started=time.time())
     start_progress_row(run, list_agents(run.root))
 
 
 def leg_settles(run: Run, leg: int, did: str) -> None:
-    add_history(run, leg=leg, session=own_session(run, leg), ended=time.time(), did=one_line(did) or "no note")
+    state = read_fields(run.state_file)
+    entry: dict[str, Any] = {
+        "leg": leg, "session": own_session(run, leg), "ended": time.time(), "did": one_line(did) or "no note",
+    }
+    if state.get("stop") == "true" and state.get("stop_reason") == "goal_complete":
+        entry["over"] = True
+    add_history(run, **entry)
     known = {(e["leg"], e["session"]) for e in read_history(run)}
     for row, number in leg_rows(run, list_agents(run.root)):
         # `state` is a model's judgement and can call a finished, idle leg "working"; "blocked" is asking the user.
@@ -205,15 +229,15 @@ def leg_settles(run: Run, leg: int, did: str) -> None:
             continue
         session = str(row.get("sessionId"))
         if (number, session) not in known:
-            add_history(run, leg=number, session=session, started=row.get("startedAt", 0) / 1000)
+            add_history(run, leg=number, session=session, started=(row.get("startedAt") or 0) / 1000)
         proc = remove_peer_row(run.root, row_id(row))
         if proc.returncode != 0:
             print(f"{row.get('name')} stays listed: {one_line(proc.stderr or proc.stdout)}", file=sys.stderr)
 
 
-def print_run(run: Run) -> None:
+def print_run(run: Run, full: bool = True) -> None:
     tree, summary = describe(run)
-    print("\n".join([f"{run.label}   {run.root}", "", *tree, "", summary]))
+    print("\n".join([f"{run.label}   {run.root}", "", *tree, "", summary]) if full else summary)
 
 
 def styled(number: int, line: str) -> str:
@@ -229,33 +253,44 @@ def watch(run: Run) -> None:
     drawn: Any = None
     content: Any = None
     changed_at, stopped_at, missing = time.monotonic(), None, 0
-    while True:
-        missing = 0 if run.state_file.is_file() else missing + 1
-        width, height = shutil.get_terminal_size((100, 30))
-        tree, summary = describe(run, legs_shown=(height - 12 - len(list(run.specs.glob("*.md")))) // 2)
-        if (tree, summary) != content and not missing:
-            content, changed_at = (tree, summary), time.monotonic()
-        tree, summary = content or (tree, summary)
-        page = [f"{run.label}   {run.root}", "Ctrl+Z goes back to the list", "", *tree]
-        frame = (page, summary, width, height)
-        if frame != drawn:
-            drawn = frame
-            sys.stdout.write("\x1b[2J\x1b[H" + "".join(styled(i, line[: width - 1]) for i, line in enumerate(page)) + "\n")
-        else:
-            sys.stdout.write("\x1b[A\r\x1b[2K")  # same line again, in place: the row stays "Working"
-        sys.stdout.write(summary[: width - 1] + "\n")
-        sys.stdout.flush()
-
-        if read_fields(run.state_file).get("stop") == "true":
-            stopped_at = stopped_at or time.monotonic()
-            history = read_history(run)
-            if (history and "did" in history[-1]) or time.monotonic() - stopped_at > LAST_NOTE_WAIT:
+    restored = False
+    sys.stdout.write("\x1b[?7l")
+    try:
+        while True:
+            state = read_fields(run.state_file)
+            missing = 0 if state else missing + 1
+            stopped = state.get("stop") == "true"
+            noted = any("did" in e for e in read_history(run)[-1:])
+            width, height = shutil.get_terminal_size((100, 30))
+            tree, summary = describe(run, legs_shown=(height - 12 - len(list(run.specs.glob("*.md")))) // 2, state=state)
+            if (tree, summary) != content and not missing:
+                content, changed_at = (tree, summary), time.monotonic()
+            tree, summary = content or (tree, summary)
+            if stopped:
+                stopped_at = stopped_at or time.monotonic()
+                done = noted or time.monotonic() - stopped_at > LAST_NOTE_WAIT
+            else:
+                stopped_at = None
+                done = False
+            done = done or missing >= 5 or time.monotonic() - changed_at > QUIET_LIMIT
+            page = [f"{run.label}   {run.root}", "Ctrl+Z goes back to the list", "", *tree]
+            frame = (page, summary, width, height)
+            if frame != drawn:
+                drawn = frame
+                head = "\x1b[2J\x1b[H" + "".join(styled(i, line[: width - 1]) for i, line in enumerate(page)) + "\n"
+            else:
+                head = "\x1b[A\r\x1b[2K"  # same line again, in place: the row stays "Working"
+            tail = "\x1b[?7h\n" if done else "\n"
+            sys.stdout.write(head + summary[: width - 1] + tail)
+            sys.stdout.flush()
+            if done:
+                restored = True
                 return
-        else:
-            stopped_at = None
-        if missing >= 5 or time.monotonic() - changed_at > QUIET_LIMIT:
-            return
-        time.sleep(tick)
+            time.sleep(tick)
+    finally:
+        if not restored:
+            sys.stdout.write("\x1b[?7h")
+            sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         run = Run(normalize_root(args.root), args.run)
         if args.done is not None and args.leg is None:
             raise PeerError("--done needs --leg", EXIT_USAGE)
+        if args.leg is not None and not run.state_file.is_file():
+            raise PeerError(f"no relay state file for {args.run!r} under {run.root}", EXIT_USAGE)
         if not (run.state_file.is_file() or run.specs.is_dir()):
             raise PeerError(f"no run {args.run!r} under {run.root}", EXIT_USAGE)
         if args.watch:
@@ -280,9 +317,12 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
         if args.leg is not None and args.done is None:
             leg_starts(run, args.leg)
+            print_run(run, full=False)
         elif args.leg is not None:
             leg_settles(run, args.leg, args.done)
-        print_run(run)
+            print_run(run, full=read_fields(run.state_file).get("stop") == "true")
+        else:
+            print_run(run)
         return EXIT_OK
     except PeerError as exc:
         print(one_line(exc.message), file=sys.stderr)

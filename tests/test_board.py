@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -15,8 +18,13 @@ from typing import Any
 
 from test_peer import REPO_ROOT, STUB_SCRIPT, PeerTestBase
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import board  # noqa: E402
+
 BOARD_PY = REPO_ROOT / "board.py"
 RUN = "ticket-loop"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 class BoardTestBase(PeerTestBase):
@@ -28,11 +36,13 @@ class BoardTestBase(PeerTestBase):
         self.history_file = self.relay_dir / f"{RUN}.legs.jsonl"
         self.write_state(leg=1)
 
-    def write_state(self, **fields: Any) -> None:
+    def write_state(self, path: Path | None = None, **fields: Any) -> None:
         # The shape relay's own template gives: comments after values, prose below.
+        target = path or self.state_file
+        target.parent.mkdir(parents=True, exist_ok=True)
         data = {"body": "/preset ticket-loop", "leg": 1, "max_legs": 20, "stop": "false", "stop_reason": "", **fields}
         lines = ["---", *(f"{k}: {v}          # a comment" for k, v in data.items()), "---", "", "## Handoff", "stop: true"]
-        self.state_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def env(self, session: str | None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
@@ -51,13 +61,16 @@ class BoardTestBase(PeerTestBase):
             encoding="utf-8", errors="replace", timeout=60, check=False,
         )
 
-    def history(self) -> list[dict[str, Any]]:
-        if not self.history_file.exists():
+    def history(self, path: Path | None = None) -> list[dict[str, Any]]:
+        target = path or self.history_file
+        if not target.exists():
             return []
-        return [json.loads(line) for line in self.history_file.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
 
-    def write_history(self, *items: dict[str, Any]) -> None:
-        self.history_file.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
+    def write_history(self, *items: dict[str, Any], path: Path | None = None) -> None:
+        target = path or self.history_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
 
     def leg_row(self, name: str, short: str, state: str = "done", cwd: Path | str | None = None, **more: Any) -> dict[str, Any]:
         return {
@@ -106,6 +119,15 @@ class TestLegStarts(BoardTestBase):
                 self.assertEqual(self.calls("rm"), [["rm", "dead0001"]])
                 self.assertEqual(len(self.calls("--bg")), 1)
 
+    def test_user_session_with_same_run_suffix_is_not_the_progress_row(self) -> None:
+        for state in ("done", "working"):
+            with self.subTest(state=state):
+                self.set_stub_state(rows=[self.leg_row(f"feat/{RUN}", "users001", state)])
+                proc = self.board("--leg", "1")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.calls("rm"), [])
+                self.assertEqual(len(self.calls("--bg")), 1)
+
     def test_new_run_drops_the_last_runs_legs_and_a_resume_keeps_them(self) -> None:
         old = ({"leg": 1, "session": "a", "started": 1, "ended": 2, "did": "one"}, {"leg": 2, "session": "b", "started": 3})
         live = [self.leg_row("project/ticket-loop", "row00001", "working")]
@@ -115,6 +137,33 @@ class TestLegStarts(BoardTestBase):
         self.assertEqual([(i["leg"], i["session"]) for i in self.history()], [(1, "a"), (2, "b"), (2, "resumed")])
         self.board("--leg", "1", session="new")
         self.assertEqual([(i["leg"], i["session"]) for i in self.history()], [(1, "new")])
+
+    def test_resuming_a_run_blocked_in_leg_1_keeps_its_history(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.board("--leg", "1", session="first")
+        self.write_state(leg=1, stop="true", stop_reason="blocked")
+        self.board("--leg", "1", "--done", "01-06 done, 07 needs a key", session="first")
+        self.assertNotIn("over", self.history()[-1])
+        self.write_state(leg=1)
+        self.board("--leg", "1", session="second")
+        self.assertEqual([(i["leg"], i["session"]) for i in self.history()], [(1, "first"), (1, "first"), (1, "second")])
+        self.assertIn("claude --resume first", self.board().stdout)
+
+    def test_new_run_after_goal_complete_in_leg_1_clears_old_history(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.board("--leg", "1", session="first")
+        self.write_state(leg=1, stop="true", stop_reason="goal_complete")
+        self.board("--leg", "1", "--done", "finished in one leg", session="first")
+        self.assertIs(self.history()[-1].get("over"), True)
+        self.write_state(leg=1)
+        self.board("--leg", "1", session="second")
+        self.assertEqual([(i["leg"], i["session"]) for i in self.history()], [(1, "second")])
+
+    def test_crashed_leg_1_without_note_keeps_history_when_revived(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.board("--leg", "1", session="crashed")
+        self.board("--leg", "1", session="revived")
+        self.assertEqual([(i["leg"], i["session"]) for i in self.history()], [(1, "crashed"), (1, "revived")])
 
     def test_without_a_session_id_the_legs_own_row_gives_it(self) -> None:
         # SKILL.md's one-liner for nested hosts unsets every CLAUDE* variable.
@@ -131,6 +180,33 @@ class TestLegStarts(BoardTestBase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
         self.assertEqual(len(self.history()), 1)
+
+    def test_progress_row_spawn_failure_exits_1_with_one_line(self) -> None:
+        self.set_stub_state(rows=[], exec_fail="daemon refused\nsecond detail line")
+        proc = self.board("--leg", "1")
+        self.assertEqual(proc.returncode, 1)
+        lines = proc.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, proc.stderr)
+        self.assertIn("progress row not started:", lines[0])
+        self.assertIn("daemon refused second detail line", lines[0])
+
+    def test_leg_prints_only_summary_while_stopped_done_prints_whole_tree(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        start_proc = self.board("--leg", "1", session="s1")
+        self.assertEqual(start_proc.returncode, 0, start_proc.stderr)
+        self.assertEqual(start_proc.stdout.splitlines(), ["leg 1 · nothing handed off yet"])
+
+        running_done = self.board("--leg", "1", "--done", "step one", session="s1")
+        self.assertEqual(running_done.returncode, 0, running_done.stderr)
+        self.assertEqual(running_done.stdout.splitlines(), ["leg 1 · 1 done · last: step one"])
+
+        self.write_state(leg=1, stop="true", stop_reason="goal_complete")
+        stopped_done = self.board("--leg", "1", "--done", "all done", session="s1")
+        self.assertEqual(stopped_done.returncode, 0, stopped_done.stderr)
+        lines = stopped_done.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("project/ticket-loop   "), lines)
+        self.assertIn("└─ legs", lines)
+        self.assertEqual(lines[-1], "goal reached · 1 leg done · last: all done")
 
 
 class TestLegSettles(BoardTestBase):
@@ -160,7 +236,7 @@ class TestLegSettles(BoardTestBase):
             self.leg_row(f"{p}/leg2", "g-fail01", "failed"),
             self.leg_row(f"{p}/leg2", "g-idle01", "working", pid=6, status="idle"),  # finished, but judged "working"
             self.leg_row(f"{p}/leg1", "g-stop01", "stopped"),
-            self.leg_row("renamed/ticket-loop/leg1", "g-label1"),  # the label is for people, not for matching
+            self.leg_row("renamed/ticket-loop/leg1", "g-label1"),  # root reached through a junction
             self.leg_row(f"{p}/leg1", "g-tree01", cwd=worktree),
         ]
         self.set_stub_state(rows=keep + gone)
@@ -171,12 +247,38 @@ class TestLegSettles(BoardTestBase):
         self.assertTrue(all(len(a) == 2 for a in self.calls("rm")), "claude rm must run without its force flags")
         self.assertEqual(self.calls("stop") + self.calls("--bg"), [])
 
+    def test_worktree_run_with_same_slug_keeps_its_legs(self) -> None:
+        tree = self.root / ".claude" / "worktrees" / "feature-x"
+        tree.mkdir(parents=True)
+        self.set_stub_state(rows=[self.leg_row(f"feature-x/{RUN}/leg2", "otherrun", "working", cwd=tree, pid=5, status="idle")])
+        self.write_state(leg=4)
+        proc = self.board("--leg", "4", "--done", "ticket 04", session="s4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls("rm"), [])
+
     def test_a_leg_that_never_reported_is_recorded_before_its_row_goes(self) -> None:
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001")])
         self.write_state(leg=3)
         self.assertEqual(self.board("--leg", "2", "--done", "ticket 02").returncode, 0)
         self.assertIn({"leg": 1, "session": "leg10001-sid", "started": 1797341418.456}, self.history())
         self.assertIn("claude --resume leg10001-sid", self.board().stdout)
+
+    def test_cleared_leg_keeps_its_recorded_start_time(self) -> None:
+        self.write_history({"leg": 1, "session": "leg10001-sid", "started": 12345})
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001", startedAt=1797341418456)])
+        self.write_state(leg=2)
+        proc = self.board("--leg", "2", "--done", "ticket 02", session="s2")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls("rm"), [["rm", "leg10001"]])
+        leg1_entries = [e for e in self.history() if e["leg"] == 1]
+        self.assertEqual(leg1_entries, [{"leg": 1, "session": "leg10001-sid", "started": 12345}])
+
+    def test_cleared_row_with_null_started_at_does_not_crash(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001", startedAt=None)])
+        self.write_state(leg=2)
+        proc = self.board("--leg", "2", "--done", "ticket 02")
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertIn({"leg": 1, "session": "leg10001-sid", "started": 0.0}, self.history())
 
     def test_refused_removal_keeps_the_row_and_is_reported(self) -> None:
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001")], rm_fail_ids=["leg10001"])
@@ -187,11 +289,17 @@ class TestLegSettles(BoardTestBase):
 
     def test_note_is_one_clean_short_line(self) -> None:
         self.set_stub_state(rows=[])
-        self.board("--leg", "1", "--done", "tests\r\npass \x1b[31mred\x1b[0m\u202e \t" + "x" * 400)
+        self.board("--leg", "1", "--done", "tests\r\npass \x1b[31mred\x1b[0m\u200b\u2028\u202e\u2066 \t" + "x" * 400)
         did = self.history()[-1]["did"]
         self.assertTrue(did.startswith("tests pass [31mred [0m xxx"), did)
         self.assertLessEqual(len(did), 160)
-        self.assertNotRegex(self.board().stdout, r"[\x00-\x09\x0b-\x1f\u202e]")
+        self.assertNotRegex(self.board().stdout, r"[\x00-\x09\x0b-\x1f\u200b\u2028\u202e\u2066]")
+
+    def test_done_without_leg_exits_2(self) -> None:
+        proc = self.board("--done", "orphan")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+        self.assertIn("--leg", proc.stderr)
 
 
 class TestPrintedTree(BoardTestBase):
@@ -209,11 +317,11 @@ class TestPrintedTree(BoardTestBase):
         self.write_history(*self.legs())
         proc = self.board()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        since = time.strftime("%H:%M", time.localtime(4500))
+        started = time.strftime("%Y-%m-%d %H:%M", time.localtime(4500))
         self.assertEqual(proc.stdout.splitlines(), [
             f"project/ticket-loop   {self.resolved_root()}",
             "",
-            f"├─ leg3      running since {since}",
+            f"├─ leg3      started {started}",
             "├─ advisor   haiku, read-only",
             "├─ worker    sonnet, full tools",
             "└─ handed off",
@@ -236,7 +344,8 @@ class TestPrintedTree(BoardTestBase):
     def test_first_leg_has_nothing_handed_off(self) -> None:
         self.write_history({"leg": 1, "session": "aaa", "started": 0})
         out = self.board().stdout
-        self.assertIn("└─ leg1      running since", out)
+        self.assertRegex(out, r"└─ leg1      started \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+        self.assertNotIn("running since", out)
         self.assertNotIn("└─ handed off", out)
         self.assertTrue(out.rstrip().endswith("\nleg 1 · nothing handed off yet"), out)
 
@@ -250,13 +359,13 @@ class TestPrintedTree(BoardTestBase):
                 out = self.board().stdout
                 self.assertTrue(out.rstrip().endswith(f"{words} · 3 legs done · last: ticket 03"), out)
                 self.assertIn("└─ legs\n   ├─ leg3          10m   ticket 03", out)
-                self.assertNotIn("running", out)
+                self.assertNotIn("started ", out)
 
     def test_crashed_leg_stays_visible_beside_the_one_that_resumed_it(self) -> None:
         self.write_state(leg=2)
         self.write_history(self.legs()[0], {"leg": 2, "session": "dead", "started": 700}, {"leg": 2, "session": "again", "started": 900})
         out = self.board().stdout
-        self.assertEqual(out.count("running since"), 1)
+        self.assertEqual(out.count("started "), 1)
         self.assertRegex(out, r"leg2 +- +no note\n.*claude --resume dead")
 
     def test_a_leg_under_a_minute(self) -> None:
@@ -276,6 +385,79 @@ class TestPrintedTree(BoardTestBase):
         proc = self.board()
         self.assertEqual(proc.returncode, 2)
         self.assertIn("ticket-loop", proc.stderr)
+
+    def test_non_utf8_byte_in_history_does_not_crash_board(self) -> None:
+        self.history_file.write_bytes(b'{"leg": 1, "session": "a", "started": 1, "ended": 2, "did": "na\xefve"}\n')
+        self.set_stub_state(rows=[])
+        proc = self.board("--leg", "2")
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+
+    def test_broken_history_lines_are_ignored(self) -> None:
+        self.history_file.write_text(
+            '{not json\n{"leg": 1}\n{"leg": 1, "session": "aaa", "started": 1, "ended": 61, "did": "kept"}\n',
+            encoding="utf-8",
+        )
+        self.write_state(leg=2)
+        proc = self.board()
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertIn("kept", proc.stdout)
+
+
+class TestRelayFolder(BoardTestBase):
+    def test_run_in_docs_relay_folder(self) -> None:
+        shutil.rmtree(self.relay_dir)
+        new_state = self.root / "docs" / "relay" / f"{RUN}.md"
+        new_history = self.root / "docs" / "relay" / f"{RUN}.legs.jsonl"
+        self.write_state(path=new_state, leg=1)
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.assertEqual(self.board("--leg", "1", session="s1").returncode, 0)
+        self.assertEqual(self.board("--leg", "1", "--done", "in docs", session="s1").returncode, 0)
+        self.assertTrue(new_history.is_file())
+        self.assertFalse(self.relay_dir.exists())
+        self.assertIn("in docs", self.board().stdout)
+
+    def test_run_in_legacy_claude_relay_folder(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.assertEqual(self.board("--leg", "1", session="s1").returncode, 0)
+        self.assertTrue(self.history_file.is_file())
+        self.assertFalse((self.root / "docs" / "relay").exists())
+
+    def test_both_folders_prefers_running_old_run_and_otherwise_docs_relay(self) -> None:
+        new_state = self.root / "docs" / "relay" / f"{RUN}.md"
+        new_history = self.root / "docs" / "relay" / f"{RUN}.legs.jsonl"
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+
+        with self.subTest("old running, new stopped -> picks old"):
+            self.write_state(path=self.state_file, leg=2, stop="false")
+            self.write_state(path=new_state, leg=1, stop="true", stop_reason="goal_complete")
+            self.assertEqual(self.board("--leg", "2", session="old-run").returncode, 0)
+            self.assertTrue(self.history_file.is_file())
+            self.assertFalse(new_history.exists())
+
+        with self.subTest("both running -> picks docs/relay"):
+            self.history_file.unlink(missing_ok=True)
+            self.write_state(path=self.state_file, leg=2, stop="false")
+            self.write_state(path=new_state, leg=1, stop="false")
+            self.assertEqual(self.board("--leg", "1", session="new-run").returncode, 0)
+            self.assertTrue(new_history.is_file())
+            self.assertFalse(self.history_file.exists())
+
+        with self.subTest("both stopped -> picks docs/relay"):
+            new_history.unlink(missing_ok=True)
+            self.write_state(path=self.state_file, leg=2, stop="true", stop_reason="blocked")
+            self.write_state(path=new_state, leg=1, stop="true", stop_reason="goal_complete")
+            self.assertIn("goal reached", self.board().stdout)
+
+    def test_leg_and_done_without_state_file_exit_2_and_create_nothing(self) -> None:
+        shutil.rmtree(self.relay_dir)
+        self.write_spec(RUN, "advisor", model="haiku")
+        for args in (("--leg", "1"), ("--leg", "1", "--done", "nothing")):
+            with self.subTest(args=args):
+                proc = self.board(*args)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+                self.assertFalse((self.root / "docs" / "relay").exists())
+                self.assertFalse(self.relay_dir.exists())
 
 
 class TestWatch(BoardTestBase):
@@ -309,7 +491,7 @@ class TestWatch(BoardTestBase):
             fh.write(json.dumps({"leg": 1, "session": "aaa", "ended": 60, "did": "all done"}) + "\n")
         out = self.finish(proc)
         self.assertTrue(out.endswith("\n"))
-        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
+        plain = ANSI_RE.sub("", out)
         self.assertEqual(plain.rstrip().splitlines()[-1], "goal reached · 1 leg done · last: all done")
         self.assertIn("leg 1 · nothing handed off yet", plain)
         self.assertIn("Ctrl+Z goes back to the list", plain)
@@ -317,19 +499,139 @@ class TestWatch(BoardTestBase):
         self.assertNotRegex(out.replace("\r\n", "\n"), r"[^\n]\x1b\[A")
         self.assertEqual(self.get_stub_calls(), [], "the progress row must not list or touch sessions")
 
+    def test_watch_updates_in_place_in_one_write(self) -> None:
+        self.write_state(leg=1)
+        leg = {"leg": 1, "session": "aaa", "started": 0}
+        self.write_history(leg)
+        chunks: list[str] = []
+
+        class RecordingWriter(io.StringIO):
+            def write(self, s: str) -> int:
+                chunks.append(s)
+                return super().write(s)
+
+        ticks = 0
+        real = board.describe
+
+        def step(*args: Any, **kwargs: Any) -> tuple[list[str], str]:
+            nonlocal ticks
+            ticks += 1
+            if ticks == 3:
+                self.write_state(leg=1, stop="true", stop_reason="goal_complete")
+                self.write_history({**leg, "ended": 60, "did": "done"})
+            return real(*args, **kwargs)
+
+        prev_tick = os.environ.get("A2A_BOARD_TICK")
+        board.describe, os.environ["A2A_BOARD_TICK"] = step, "0.01"
+        try:
+            with contextlib.redirect_stdout(RecordingWriter()):
+                board.watch(board.Run(Path(self.resolved_root()), RUN))
+        finally:
+            board.describe = real
+            if prev_tick is None:
+                os.environ.pop("A2A_BOARD_TICK", None)
+            else:
+                os.environ["A2A_BOARD_TICK"] = prev_tick
+        in_place = [c for c in chunks if "\x1b[A" in c]
+        self.assertTrue(in_place, "expected at least one in-place summary tick")
+        for chunk in in_place:
+            self.assertTrue(chunk.endswith("\n"), f"in-place tick must be one complete write: {chunk!r}")
+
+    def test_watch_disables_line_wrap_and_restores_it_on_exit_and_error(self) -> None:
+        self.write_state(leg=1, stop="true", stop_reason="goal_complete")
+        self.write_history({"leg": 1, "session": "aaa", "started": 0, "ended": 60, "did": "done"})
+        out = io.StringIO()
+        prev_tick = os.environ.get("A2A_BOARD_TICK")
+        os.environ["A2A_BOARD_TICK"] = "0.01"
+        try:
+            with contextlib.redirect_stdout(out):
+                board.watch(board.Run(Path(self.resolved_root()), RUN))
+        finally:
+            if prev_tick is None:
+                os.environ.pop("A2A_BOARD_TICK", None)
+            else:
+                os.environ["A2A_BOARD_TICK"] = prev_tick
+        normal = out.getvalue()
+        self.assertTrue(normal.startswith("\x1b[?7l"), repr(normal[:20]))
+        self.assertEqual(normal.count("\x1b[?7l"), 1)
+        self.assertIn("\x1b[?7h", normal[-10:])
+        self.assertEqual(normal.count("\x1b[?7h"), 1)
+
+        err_out = io.StringIO()
+        real = board.describe
+
+        def boom(*args: Any, **kwargs: Any) -> tuple[list[str], str]:
+            raise RuntimeError("boom")
+
+        board.describe = boom
+        try:
+            with contextlib.redirect_stdout(err_out):
+                with self.assertRaises(RuntimeError):
+                    board.watch(board.Run(Path(self.resolved_root()), RUN))
+        finally:
+            board.describe = real
+        aborted = err_out.getvalue()
+        self.assertTrue(aborted.startswith("\x1b[?7l"), repr(aborted))
+        self.assertTrue(aborted.endswith("\x1b[?7h"), repr(aborted))
+
+    def test_watch_draws_note_that_lands_during_describe(self) -> None:
+        self.write_state(leg=1, stop="true", stop_reason="goal_complete")
+        leg = {"leg": 1, "session": "a", "started": 0}
+        self.write_history(leg)
+        real, out = board.describe, io.StringIO()
+
+        def describe(*args: Any, **kwargs: Any) -> tuple[list[str], str]:
+            seen = real(*args, **kwargs)
+            self.write_history({**leg, "ended": 60, "did": "all done"})
+            return seen
+
+        prev_tick = os.environ.get("A2A_BOARD_TICK")
+        board.describe, os.environ["A2A_BOARD_TICK"] = describe, "0.01"
+        try:
+            with contextlib.redirect_stdout(out):
+                board.watch(board.Run(Path(self.resolved_root()), RUN))
+        finally:
+            board.describe = real
+            if prev_tick is None:
+                os.environ.pop("A2A_BOARD_TICK", None)
+            else:
+                os.environ["A2A_BOARD_TICK"] = prev_tick
+        self.assertIn("all done", out.getvalue().splitlines()[-1])
+
+    def test_leg_resumed_in_own_chat_records_new_start_and_watch_waits_for_new_note(self) -> None:
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.board("--leg", "3", session="s3")
+        self.write_state(leg=3, stop="true", stop_reason="blocked")
+        self.board("--leg", "3", "--done", "blocked: needs a key", session="s3")
+        self.write_state(leg=3)
+        self.board("--leg", "3", session="s3")
+        tree = self.board().stdout
+        self.assertNotIn("starting", tree)
+        self.assertIn("started ", tree)
+        self.assertNotIn("blocked: needs a key", tree)
+
+        self.write_state(leg=3, stop="true", stop_reason="goal_complete")
+        proc = self.start()
+        time.sleep(0.5)
+        self.assertIsNone(proc.poll(), "the page ended before the leg's new closing note was written")
+        self.board("--leg", "3", "--done", "resumed and finished", session="s3")
+        out = ANSI_RE.sub("", self.finish(proc))
+        self.assertEqual(out.rstrip().splitlines()[-1], "goal reached · 1 leg done · last: resumed and finished")
+
     def test_a_long_run_fits_a_small_window(self) -> None:
         self.write_spec(RUN, "advisor")
         self.write_state(leg=14, stop="true", stop_reason="max_legs")
         self.write_history(*({"leg": i, "session": f"{i}" * 9, "started": 0, "ended": 60, "did": "ticket " * 30} for i in range(1, 14)))
         out = self.finish(self.start(LINES="24", COLUMNS="80"))
-        page = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out).replace("\r\n", "\n").splitlines()
+        page = ANSI_RE.sub("", out).replace("\r\n", "\n").splitlines()
         self.assertLess(len(page), 24)
         self.assertLess(max(map(len, page)), 80)
         self.assertIn("leg13", "\n".join(page))
         self.assertRegex("\n".join(page), r"└─ \d+ earlier, in ticket-loop\.legs\.jsonl")
 
     def test_ends_when_the_state_file_is_gone_but_survives_a_rewrite(self) -> None:
-        self.write_history({"leg": 1, "session": "aaa", "started": 0})
+        self.write_state(leg=2)
+        self.write_history({"leg": 1, "session": "aaa", "started": 0, "ended": 60, "did": "one"})
         proc = self.start()
         time.sleep(0.7)
         text = self.state_file.read_text(encoding="utf-8")
@@ -339,7 +641,9 @@ class TestWatch(BoardTestBase):
         time.sleep(0.7)
         self.assertIsNone(proc.poll(), "a file that is being rewritten is not gone")
         self.state_file.unlink()
-        self.finish(proc)
+        out = ANSI_RE.sub("", self.finish(proc))
+        self.assertIn("leg 2 · 1 done · last: one", out)
+        self.assertNotIn("leg 1 ·", out)
 
 
 if __name__ == "__main__":
