@@ -29,6 +29,17 @@ def cwd_to_slug(cwd: str | Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
 
 
+def load_peer_module() -> Any:
+    import importlib.util
+
+    spec_loader = importlib.util.spec_from_file_location("peer_mod", PEER_PY)
+    assert spec_loader and spec_loader.loader
+    peer_mod = importlib.util.module_from_spec(spec_loader)
+    sys.modules["peer_mod"] = peer_mod
+    spec_loader.loader.exec_module(peer_mod)
+    return peer_mod
+
+
 class PeerTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="a2a_peer_test_")
@@ -249,7 +260,7 @@ class TestPeerSpawnAndArgv(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-alpha-advisor",
+                    "name": "project/relay-alpha/advisor",
                     "id": "cc669807",
                     "pid": 12345,
                     "action": "spawned",
@@ -268,14 +279,14 @@ class TestPeerSpawnAndArgv(PeerTestBase):
                 "--bg",
                 "--dangerously-skip-permissions",
                 "--name",
-                "relay-alpha-advisor",
+                "project/relay-alpha/advisor",
                 "--model",
                 "sonnet",
                 "--effort",
                 "high",
                 "--agent",
                 "a2a-peer",
-                f"You are relay-alpha-advisor. Read and follow {expected_spec_abs}.",
+                f"You are project/relay-alpha/advisor. Read and follow {expected_spec_abs}.",
             ],
         )
         updated = spec.read_text(encoding="utf-8")
@@ -320,12 +331,12 @@ class TestPeerSpawnAndArgv(PeerTestBase):
                 "--exact-context",
                 "--dangerously-skip-permissions",
                 "--name",
-                "vibe-kit-worker",
+                "project/vibe-kit/worker",
                 "--model",
                 "Neon",
                 "--effort",
                 "medium",
-                f"You are vibe-kit-worker. Read and follow {expected_spec_abs}.",
+                f"You are project/vibe-kit/worker. Read and follow {expected_spec_abs}.",
             ],
         )
         self.assertNotIn("--agent", spawn_calls[0]["argv"])
@@ -387,6 +398,121 @@ class TestPeerSpawnAndArgv(PeerTestBase):
         self.assertIn("accept the trust prompt", proc.stderr)
 
 
+class TestNames(PeerTestBase):
+    """Names are paths, `<project>/<run>/<role>`: what `claude agents` shows and what SendMessage takes."""
+
+    def row(self, name: str, short: str, *, cwd: Path | None = None, **fields: Any) -> dict[str, Any]:
+        sid = f"{short}-0000-4000-8000-000000000001"
+        return {
+            "id": short, "sessionId": sid, "name": name, "kind": "background",
+            "cwd": self.resolved_root(cwd), "startedAt": 1797341418456, **fields,
+        }
+
+    def spawn_plan(self, short: str) -> list[dict[str, Any]]:
+        return [{
+            "id": short, "sessionId": f"{short}-0000-4000-8000-000000000001", "pid": 41001, "status": "idle",
+            "transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+        }]
+
+    def spawned_name(self) -> str:
+        argv = next(c["argv"] for c in self.get_stub_calls() if c["argv"][:1] == ["--bg"])
+        return argv[argv.index("--name") + 1]
+
+    def test_run_label_is_readable_and_leaves_room_for_the_member(self) -> None:
+        run_label = load_peer_module().run_label
+        cases = [
+            ("D:/work/textkit", "ticket-loop", "textkit/ticket-loop"),
+            ("D:/work/claude cli a2a", "ticket-loop", "claude-cli-a2a/ticket-loop"),
+            ("D:/work/autocomplete_extension", "ticket-loop", "autocomplete-ext/ticket-loop"),
+            ("D:/work/playground/2", "mvd-tickets", "playground-2/mvd-tickets"),  # "2" alone says nothing
+            ("D:/work/My.App", "demo", "my-app/demo"),
+            ("D:/work/\u30d7\u30ed\u30b8\u30a7\u30af\u30c8", "demo", "project/demo"),
+            ("D:/work/textkit", "release-228-readiness-2026", "text/release-228-readiness-2026"),
+        ]
+        for root, run, expected in cases:
+            with self.subTest(root=root, run=run):
+                label = run_label(Path(root), run)
+                self.assertEqual(label, expected)
+                # `claude agents` shows 40 characters of a name, and the member's own part comes last.
+                self.assertLessEqual(len(f"{label}/pressure"), 40)
+
+    def test_name_taken_in_another_folder_gets_a_number(self) -> None:
+        # A stopped session counts too: its owner respawns it under the same name later.
+        for fields in ({"pid": 5001, "status": "idle"}, {"state": "stopped"}):
+            with self.subTest(fields=fields):
+                spec = self.write_spec("ticket-loop", "advisor")
+                self.set_stub_state(
+                    rows=[self.row("project/ticket-loop/advisor", "bbbb2222", cwd=self.other_cwd, **fields)],
+                    spawn_plan=self.spawn_plan("aaaa1111"),
+                )
+                proc = self.run_peer(["ensure", "ticket-loop", "--root", str(self.root), "--wait", "2"])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.spawned_name(), "project/ticket-loop/advisor-2")
+                self.assertEqual(self.parse_json_lines(proc.stdout)[-1]["name"], "project/ticket-loop/advisor-2")
+
+                for args in (["ensure", "ticket-loop", "--wait", "2"], ["status", "ticket-loop/advisor"]):
+                    proc = self.run_peer([*args, "--root", str(self.root)])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(self.parse_json_lines(proc.stdout)[-1]["name"], "project/ticket-loop/advisor-2")
+                proc = self.run_peer(["stop", "ticket-loop", "--root", str(self.root), "--remove"])
+                self.assertEqual([r["id"] for r in self.parse_json_lines(proc.stdout)], ["aaaa1111"], proc.stderr)
+                self.assertFalse(spec.exists())
+
+    def test_numbered_leftover_in_this_folder_still_counts_as_this_peer(self) -> None:
+        # A live, unpinned "-2" of this very peer must not be joined by a second one.
+        self.write_spec("ticket-loop", "advisor")
+        self.set_stub_state(rows=[self.row("project/ticket-loop/advisor-2", "cccc3333", pid=5003, status="idle")])
+        proc = self.run_peer(["ensure", "ticket-loop", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("duplicate", proc.stderr.lower())
+
+    def test_pinned_peer_keeps_the_name_it_was_started_with(self) -> None:
+        # Runs started before names became paths: the session, not the naming rule, says what to send to.
+        old = "relay-ticket-loop-advisor"
+        row = self.row(old, "dddd4444", pid=5004, status="idle")
+        self.write_spec("relay-ticket-loop", "advisor", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        run = ["relay-ticket-loop", "--root", str(self.root)]
+
+        self.set_stub_state(rows=[row])
+        proc = self.run_peer(["ensure", *run, "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([(r["name"], r["action"]) for r in self.parse_json_lines(proc.stdout)], [(old, "reused")])
+        proc = self.run_peer(["status", "relay-ticket-loop/advisor", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.parse_json_lines(proc.stdout)[0]["name"], old)
+
+        asleep = {k: v for k, v in row.items() if k not in ("pid", "status")} | {"state": "done"}
+        self.set_stub_state(rows=[asleep], respawn_plan={"dddd4444": {"pid": 5005, "status": "idle"}})
+        proc = self.run_peer(["ensure", *run, "--wait", "2"])
+        self.assertEqual([(r["name"], r["action"]) for r in self.parse_json_lines(proc.stdout)], [(old, "respawned")], proc.stderr)
+        proc = self.run_peer(["stop", *run])
+        self.assertEqual([(r["name"], r["action"]) for r in self.parse_json_lines(proc.stdout)], [(old, "stopped")], proc.stderr)
+
+    def test_stop_finds_an_old_name_through_a_spec_that_no_longer_parses(self) -> None:
+        row = self.row("relay-demo-advisor", "ffff6666", pid=5007, status="idle")
+        spec = self.write_spec("demo", "advisor", session_id=row["sessionId"])
+        spec.write_bytes(spec.read_bytes().replace(b"model: sonnet", b"model: \xff\xfe broken line"))
+        self.set_stub_state(rows=[row])
+        proc = self.run_peer(["stop", "demo", "--root", str(self.root)])
+        self.assertEqual([(r["id"], r["action"]) for r in self.parse_json_lines(proc.stdout)], [("ffff6666", "stopped")], proc.stderr)
+
+    def test_status_takes_the_printed_name_or_run_and_role(self) -> None:
+        row = self.row("project/demo/advisor", "eeee5555", pid=5006, status="busy")
+        self.write_spec("demo", "advisor", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(rows=[row])
+        for name in ("project/demo/advisor", "demo/advisor"):
+            with self.subTest(name=name):
+                proc = self.run_peer(["status", name, "--root", str(self.root)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.parse_json_lines(proc.stdout)[0]["name"], "project/demo/advisor")
+        for bad in ("demo-advisor", "a/b/c/d", "demo/", "/advisor", "demo/Bad"):
+            with self.subTest(name=bad):
+                proc = self.run_peer(["status", bad, "--root", str(self.root)])
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+
+
 class TestRowShapesAndLiveness(PeerTestBase):
     def test_live_idle_and_busy_rows_are_reused(self) -> None:
         for status in ("idle", "busy"):
@@ -402,7 +528,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                         {
                             "id": "cc669807",
                             "sessionId": sid,
-                            "name": "relay-live-advisor",
+                            "name": "project/relay-live/advisor",
                             "kind": "background",
                             "cwd": self.resolved_root(),
                             "startedAt": 1797340793868,
@@ -418,7 +544,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                     records,
                     [
                         {
-                            "name": "relay-live-advisor",
+                            "name": "project/relay-live/advisor",
                             "id": "cc669807",
                             "pid": 31001,
                             "action": "reused",
@@ -437,7 +563,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 {
                     "id": "cc669807",
                     "sessionId": sid,
-                    "name": "relay-wait-advisor",
+                    "name": "project/relay-wait/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "startedAt": 1797340793868,
@@ -467,7 +593,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                         {
                             "id": "546015dc",
                             "sessionId": sid,
-                            "name": "relay-dead-advisor",
+                            "name": "project/relay-dead/advisor",
                             "kind": "background",
                             "cwd": self.resolved_root(),
                             "startedAt": 1797341418456,
@@ -484,7 +610,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                     records,
                     [
                         {
-                            "name": "relay-dead-advisor",
+                            "name": "project/relay-dead/advisor",
                             "id": "546015dc",
                             "pid": 44001,
                             "action": "respawned",
@@ -509,7 +635,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
             "kind": "background",
             "startedAt": 1797366078733,
             "sessionId": sid,
-            "name": "relay-race-peer",
+            "name": "project/relay-race/peer",
             "state": "stopped",
         }
         pid_without_status_row = {**dead_row, "pid": 23824}
@@ -531,7 +657,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-race-peer",
+                    "name": "project/relay-race/peer",
                     "id": "85dec08b",
                     "pid": 23824,
                     "action": "respawned",
@@ -553,7 +679,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 {
                     "id": "cc669807",
                     "sessionId": sid,
-                    "name": "relay-st-advisor",
+                    "name": "project/relay-st/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 51001,
@@ -561,7 +687,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 }
             ]
         )
-        proc = self.run_peer(["status", "relay-st-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-st/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         rec = self.parse_json_lines(proc.stdout)[0]
         self.assertEqual(rec["status"], "busy")
@@ -574,7 +700,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 {
                     "id": "cc669807",
                     "sessionId": sid,
-                    "name": "relay-st-advisor",
+                    "name": "project/relay-st/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 51001,
@@ -583,7 +709,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 }
             ]
         )
-        proc = self.run_peer(["status", "relay-st-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-st/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 3)
         self.assertIn("needs a human: user input", proc.stderr)
 
@@ -593,19 +719,19 @@ class TestRowShapesAndLiveness(PeerTestBase):
                 {
                     "id": "cc669807",
                     "sessionId": sid,
-                    "name": "relay-st-advisor",
+                    "name": "project/relay-st/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
                 }
             ]
         )
-        proc = self.run_peer(["status", "relay-st-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-st/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 4)
 
         # Missing -> 4
         self.set_stub_state(rows=[])
-        proc = self.run_peer(["status", "relay-st-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-st/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 4)
 
 
@@ -617,7 +743,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "dead1111",
                     "sessionId": "dead1111-0000-0000-0000-000000000001",
-                    "name": "relay-pin-worker",
+                    "name": "project/relay-pin/worker",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "stopped",
@@ -641,14 +767,14 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-pin-worker",
+                    "name": "project/relay-pin/worker",
                     "id": "dead1111",
                     "pid": None,
                     "action": "leftover",
                     "mode": None,
                 },
                 {
-                    "name": "relay-pin-worker",
+                    "name": "project/relay-pin/worker",
                     "id": "live2222",
                     "pid": 61001,
                     "action": "spawned",
@@ -669,7 +795,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "dead1111",
                     "sessionId": "dead1111-0000-0000-0000-000000000001",
-                    "name": "relay-pin2-advisor",
+                    "name": "project/relay-pin2/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
@@ -677,7 +803,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "live2222",
                     "sessionId": pinned_sid,
-                    "name": "relay-pin2-advisor",
+                    "name": "project/relay-pin2/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 62001,
@@ -693,14 +819,14 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-pin2-advisor",
+                    "name": "project/relay-pin2/advisor",
                     "id": "dead1111",
                     "pid": None,
                     "action": "leftover",
                     "mode": None,
                 },
                 {
-                    "name": "relay-pin2-advisor",
+                    "name": "project/relay-pin2/advisor",
                     "id": "live2222",
                     "pid": 62001,
                     "action": "reused",
@@ -717,7 +843,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "aaaa1111",
                     "sessionId": pinned_sid,
-                    "name": "relay-dup-advisor",
+                    "name": "project/relay-dup/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 63001,
@@ -726,7 +852,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "bbbb2222",
                     "sessionId": "bbbb2222-0000-0000-0000-000000000002",
-                    "name": "relay-dup-advisor",
+                    "name": "project/relay-dup/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 63002,
@@ -744,7 +870,7 @@ class TestSessionPinningAndDuplicates(PeerTestBase):
                 {
                     "id": "cccc3333",
                     "sessionId": "cccc3333-0000-0000-0000-000000000003",
-                    "name": "relay-dup2-advisor",
+                    "name": "project/relay-dup2/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 63003,
@@ -774,7 +900,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "b062e484",
                     "sessionId": sid,
-                    "name": "relay-wisp-ok-pressure",
+                    "name": "project/relay-wisp-ok/pressure",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
@@ -794,7 +920,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-wisp-ok-pressure",
+                    "name": "project/relay-wisp-ok/pressure",
                     "id": "b062e484",
                     "pid": 71001,
                     "action": "respawned",
@@ -825,7 +951,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "b062e484",
                     "sessionId": old_sid,
-                    "name": "relay-wisp-fall-pressure",
+                    "name": "project/relay-wisp-fall/pressure",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
@@ -855,7 +981,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-wisp-fall-pressure",
+                    "name": "project/relay-wisp-fall/pressure",
                     "id": "d099e111",
                     "pid": 72002,
                     "action": "replaced",
@@ -892,7 +1018,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "cc669807",
                     "sessionId": sid,
-                    "name": "relay-noagent-respawn-advisor",
+                    "name": "project/relay-noagent-respawn/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "stopped",
@@ -937,7 +1063,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "7305e8c3",
                     "sessionId": old_sid,
-                    "name": "relay-taint-advisor",
+                    "name": "project/relay-taint/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 74001,
@@ -962,7 +1088,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-taint-advisor",
+                    "name": "project/relay-taint/advisor",
                     "id": "88889999",
                     "pid": 74002,
                     "action": "replaced",
@@ -988,7 +1114,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "7305e8c3",
                     "sessionId": old_sid,
-                    "name": "relay-taint-respawn-advisor",
+                    "name": "project/relay-taint-respawn/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
@@ -1052,7 +1178,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 {
                     "id": "bc943dfd",
                     "sessionId": sid,
-                    "name": "relay-mode-advisor",
+                    "name": "project/relay-mode/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 75001,
@@ -1068,7 +1194,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
 
 class TestSafetyPathsSpacesAndRootIsolation(PeerTestBase):
     def test_root_flag_is_required_on_every_command(self) -> None:
-        for cmd in (["ensure", "run-a"], ["status", "run-a-peer"], ["stop", "run-a"]):
+        for cmd in (["ensure", "run-a"], ["status", "run-a/peer"], ["stop", "run-a"]):
             with self.subTest(cmd=cmd):
                 proc = self.run_peer(cmd)
                 self.assertEqual(proc.returncode, 2)
@@ -1149,7 +1275,7 @@ class TestSafetyPathsSpacesAndRootIsolation(PeerTestBase):
         expected_spec = os.path.realpath(os.path.abspath(str(spec)))
         self.assertEqual(
             spawn_call["argv"][-1],
-            f"You are relay-space-advisor. Read and follow {expected_spec}.",
+            f"You are my-project-with/relay-space/advisor. Read and follow {expected_spec}.",
         )
 
 
@@ -1163,7 +1289,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "foo11111",
                     "sessionId": "foo11111-0000-0000-0000-000000000001",
-                    "name": "relay-foo-advisor",
+                    "name": "project/relay-foo/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 91001,
@@ -1181,7 +1307,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "bar33333",
                     "sessionId": "bar33333-0000-0000-0000-000000000003",
-                    "name": "relay-foo-bar-advisor",
+                    "name": "project/relay-foo-bar/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 91003,
@@ -1190,7 +1316,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "oth44444",
                     "sessionId": "oth44444-0000-0000-0000-000000000004",
-                    "name": "relay-foo-advisor",
+                    "name": "project/relay-foo/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(self.other_cwd),
                     "pid": 91004,
@@ -1206,7 +1332,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-foo-advisor",
+                    "name": "project/relay-foo/advisor",
                     "id": "foo11111",
                     "pid": 91001,
                     "action": "stopped",
@@ -1228,7 +1354,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "foo11111",
                     "sessionId": "foo11111-0000-0000-0000-000000000001",
-                    "name": "relay-foo-advisor",
+                    "name": "project/relay-foo/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 92001,
@@ -1237,7 +1363,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "foo22222",
                     "sessionId": "foo22222-0000-0000-0000-000000000002",
-                    "name": "relay-foo-worker",
+                    "name": "project/relay-foo/worker",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "stopped",
@@ -1277,7 +1403,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 {
                     "id": "wrk99999",
                     "sessionId": "wrk99999-0000-0000-0000-000000000009",
-                    "name": "relay-unpushed-worker",
+                    "name": "project/relay-unpushed/worker",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 93001,
@@ -1335,7 +1461,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         row = {
             "id": "cc669807",
             "sessionId": sid,
-            "name": "relay-read-advisor",
+            "name": "project/relay-read/advisor",
             "kind": "background",
             "cwd": self.resolved_root(),
             "pid": 31001,
@@ -1347,7 +1473,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.assertEqual(self.parse_json_lines(proc.stdout)[0]["action"], "reused")
         self.assertEqual([c["argv"] for c in self.get_stub_calls()], [["agents", "--json", "--all"]])
 
-        proc = self.run_peer(["status", "relay-read-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-read/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_spawn_wait_timeout_pins_session_so_next_ensure_reuses(self) -> None:
@@ -1367,7 +1493,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.set_stub_state(rows=[{
             "id": "abcd1234",
             "sessionId": sid,
-            "name": "relay-slow-advisor",
+            "name": "project/relay-slow/advisor",
             "kind": "background",
             "cwd": self.resolved_root(),
             "pid": 31002,
@@ -1378,13 +1504,13 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.assertEqual(self.parse_json_lines(proc.stdout)[0]["action"], "reused")
 
     def test_hyphenated_role_is_refused_so_peer_names_stay_unambiguous(self) -> None:
-        # Review M3: run "a" + role "b-c" and run "a-b" + role "c" would both be "a-b-c".
+        # ensure adds "-2" to a name that is taken, so a role may not bring a "-" of its own.
         self.write_spec("a", "b-c")
         self.write_spec("a-b", "c")
         self.set_stub_state(rows=[{
             "id": "abc00001",
             "sessionId": "abc00001-0000-4000-8000-000000000001",
-            "name": "a-b-c",
+            "name": "project/a-b/c",
             "kind": "background",
             "cwd": self.resolved_root(),
             "pid": 31003,
@@ -1410,7 +1536,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                     rows=[{
                         "id": "546015dc",
                         "sessionId": sid,
-                        "name": "relay-old-advisor",
+                        "name": "project/relay-old/advisor",
                         "kind": "background",
                         "cwd": self.resolved_root(),
                         "state": "done",
@@ -1442,7 +1568,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
             rows=[{
                 "id": "b062e484",
                 "sessionId": sid,
-                "name": "relay-wisp-stale-pressure",
+                "name": "project/relay-wisp-stale/pressure",
                 "kind": "background",
                 "cwd": self.resolved_root(),
                 "state": "done",
@@ -1461,7 +1587,7 @@ class TestStopAndPrefixIsolation(PeerTestBase):
     def test_bad_root_exits_2_and_missing_run_folder_says_nothing_to_stop(self) -> None:
         # Review M5: a wrong --root must not look like a successful stop while bypass peers keep running.
         missing_root = str(self.tmp_path / "no-such-project")
-        for cmd in (["stop", "relay-x"], ["status", "relay-x-advisor"], ["ensure", "relay-x"]):
+        for cmd in (["stop", "relay-x"], ["status", "relay-x/advisor"], ["ensure", "relay-x"]):
             with self.subTest(cmd=cmd):
                 proc = self.run_peer([*cmd, "--root", missing_root])
                 self.assertEqual(proc.returncode, 2, proc.stderr)
@@ -1488,7 +1614,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "moved111",
                     "sessionId": sid,
-                    "name": "relay-moved-advisor",
+                    "name": "project/relay-moved/advisor",
                     "kind": "background",
                     "cwd": other,
                     "pid": 41001,
@@ -1508,7 +1634,7 @@ class TestReviewMinors(PeerTestBase):
 
         proc = self.run_peer(["ensure", "relay-moved", "--root", str(self.root), "--wait", "2"])
         self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("relay-moved-advisor", proc.stderr)
+        self.assertIn("project/relay-moved/advisor", proc.stderr)
         self.assertIn(sid, proc.stderr)
         self.assertIn(other, proc.stderr)
         argv_list = [c["argv"] for c in self.get_stub_calls()]
@@ -1571,7 +1697,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "aaaa1111",
                     "sessionId": sid_wait,
-                    "name": "relay-multi-advisor",
+                    "name": "project/relay-multi/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 45001,
@@ -1581,7 +1707,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "bbbb2222",
                     "sessionId": sid_dead,
-                    "name": "relay-multi-worker",
+                    "name": "project/relay-multi/worker",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "state": "done",
@@ -1592,14 +1718,14 @@ class TestReviewMinors(PeerTestBase):
 
         proc = self.run_peer(["ensure", "relay-multi", "--root", str(self.root), "--wait", "2"])
         self.assertEqual(proc.returncode, 3, proc.stderr)
-        self.assertIn("relay-multi-advisor", proc.stderr)
+        self.assertIn("project/relay-multi/advisor", proc.stderr)
         self.assertIn("needs a human", proc.stderr)
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(
             records,
             [
                 {
-                    "name": "relay-multi-worker",
+                    "name": "project/relay-multi/worker",
                     "id": "bbbb2222",
                     "pid": 45002,
                     "action": "respawned",
@@ -1617,7 +1743,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "adv11111",
                     "sessionId": "adv11111-0000-4000-8000-000000000001",
-                    "name": "relay-notes-advisor",
+                    "name": "project/relay-notes/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 46001,
@@ -1631,7 +1757,7 @@ class TestReviewMinors(PeerTestBase):
         self.assertIn("NOTES.md", proc.stderr)
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["name"], "relay-notes-advisor")
+        self.assertEqual(records[0]["name"], "project/relay-notes/advisor")
         self.assertEqual(records[0]["action"], "stopped")
         self.assertIn(["stop", "adv11111"], [c["argv"] for c in self.get_stub_calls()])
 
@@ -1643,7 +1769,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "adv11111",
                     "sessionId": "adv11111-0000-4000-8000-000000000001",
-                    "name": "relay-stopfail-advisor",
+                    "name": "project/relay-stopfail/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 47001,
@@ -1652,7 +1778,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "wrk22222",
                     "sessionId": "wrk22222-0000-4000-8000-000000000002",
-                    "name": "relay-stopfail-worker",
+                    "name": "project/relay-stopfail/worker",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 47002,
@@ -1664,10 +1790,10 @@ class TestReviewMinors(PeerTestBase):
 
         proc = self.run_peer(["stop", "relay-stopfail", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("relay-stopfail-advisor", proc.stderr)
+        self.assertIn("project/relay-stopfail/advisor", proc.stderr)
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["name"], "relay-stopfail-worker")
+        self.assertEqual(records[0]["name"], "project/relay-stopfail/worker")
         self.assertEqual(records[0]["action"], "stopped")
         argv_list = [c["argv"] for c in self.get_stub_calls()]
         self.assertIn(["stop", "adv11111"], argv_list)
@@ -1751,11 +1877,11 @@ class TestReviewMinors(PeerTestBase):
         self.assertIn("broken.md", proc.stderr)
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["name"], "relay-utf8-worker")
+        self.assertEqual(records[0]["name"], "project/relay-utf8/worker")
         self.assertEqual(records[0]["action"], "spawned")
 
         # Also verify main() catches UnicodeDecodeError on status with exit 2 and no Traceback.
-        proc_st = self.run_peer(["status", "relay-utf8-broken", "--root", str(self.root)])
+        proc_st = self.run_peer(["status", "relay-utf8/broken", "--root", str(self.root)])
         self.assertEqual(proc_st.returncode, 2, proc_st.stderr)
         self.assertNotIn("Traceback", proc_st.stderr)
 
@@ -1777,7 +1903,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "b062e484",
                     "sessionId": old_sid,
-                    "name": "relay-wisp-live-pressure",
+                    "name": "project/relay-wisp-live/pressure",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 75001,
@@ -1802,7 +1928,7 @@ class TestReviewMinors(PeerTestBase):
             records,
             [
                 {
-                    "name": "relay-wisp-live-pressure",
+                    "name": "project/relay-wisp-live/pressure",
                     "id": "e1112222",
                     "pid": 75002,
                     "action": "replaced",
@@ -1857,7 +1983,7 @@ class TestReviewMinors(PeerTestBase):
                 {
                     "id": "7305e8c3",
                     "sessionId": sid,
-                    "name": "relay-st-taint-advisor",
+                    "name": "project/relay-st-taint/advisor",
                     "kind": "background",
                     "cwd": self.resolved_root(),
                     "pid": 77001,
@@ -1866,14 +1992,14 @@ class TestReviewMinors(PeerTestBase):
             ]
         )
 
-        proc = self.run_peer(["status", "relay-st-taint-advisor", "--root", str(self.root)])
+        proc = self.run_peer(["status", "relay-st-taint/advisor", "--root", str(self.root)])
         self.assertEqual(proc.returncode, 4, proc.stderr)
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(
             records,
             [
                 {
-                    "name": "relay-st-taint-advisor",
+                    "name": "project/relay-st-taint/advisor",
                     "id": "7305e8c3",
                     "pid": 77001,
                     "status": "idle",
@@ -1885,7 +2011,6 @@ class TestReviewMinors(PeerTestBase):
 
 class TestSkillDocAndLiveHelpers(unittest.TestCase):
     def test_skill_md_spec_example_parses_with_peer_parse_spec(self) -> None:
-        import importlib.util
         import re
 
         skill_path = REPO_ROOT / "SKILL.md"
@@ -1900,18 +2025,14 @@ class TestSkillDocAndLiveHelpers(unittest.TestCase):
             f"Expected exactly 1 peer spec example block in SKILL.md, found {len(spec_blocks)}",
         )
 
-        spec_loader = importlib.util.spec_from_file_location("peer_mod", PEER_PY)
-        assert spec_loader and spec_loader.loader
-        peer_mod = importlib.util.module_from_spec(spec_loader)
-        sys.modules["peer_mod"] = peer_mod
-        spec_loader.loader.exec_module(peer_mod)
+        peer_mod = load_peer_module()
 
         with tempfile.TemporaryDirectory(prefix="a2a_skill_spec_") as td:
             spec_file = Path(td) / "advisor.md"
             spec_file.write_text(spec_blocks[0], encoding="utf-8")
-            parsed = peer_mod.parse_spec("sample-run", spec_file)
+            parsed = peer_mod.parse_spec(Path("D:/work/textkit"), "sample-run", spec_file)
 
-        self.assertEqual(parsed.name, "sample-run-advisor")
+        self.assertEqual(parsed.name, "textkit/sample-run/advisor")
         self.assertEqual(parsed.model, "haiku")
         self.assertEqual(parsed.binary, "claude")
         self.assertEqual(parsed.agent, "a2a-peer")

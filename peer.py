@@ -40,9 +40,8 @@ def worst_exit_code(codes: list[int]) -> int:
     return max(codes, key=lambda c: EXIT_SEVERITY.get(c, 0))
 
 NAME_PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-# Roles carry no "-", so "<run>-<role>" splits one way only: run "a" + role "b-c" can't collide with run "a-b" + role "c".
+# Roles carry no "-": ensure adds "-2" to a name that another folder's session already has.
 ROLE_RE = re.compile(r"^[a-z0-9]{1,63}$")
-FULL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,126}$")
 UNSAFE_CHARS = frozenset('"%!^&|<>\r\n')
 
 ALLOWED_BINARIES = frozenset({"claude", "claude-wisp"})
@@ -96,12 +95,26 @@ def validate_name_part(part: str, label: str) -> None:
         )
 
 
-def validate_full_name(name: str) -> None:
-    if not FULL_NAME_RE.fullmatch(name):
-        raise PeerError(
-            f"Invalid peer name {name!r}: must match {FULL_NAME_RE.pattern}",
-            EXIT_USAGE,
-        )
+def run_label(root: Path, run: str) -> str:
+    """`<project>/<run>`, the start of every session name in a run.
+
+    `claude agents` shows 40 characters of a name and cuts the end, so a long run name shortens the project's part.
+    """
+    folder = root.name if len(root.name) > 2 else f"{root.parent.name}-{root.name}"  # "2" alone says nothing
+    room = max(4, min(16, 30 - len(run)))
+    project = re.sub(r"[^a-z0-9]+", "-", folder.lower()).strip("-")[:room].rstrip("-")
+    return f"{project or 'project'}/{run}"
+
+
+def split_peer_name(name: str) -> tuple[str, str]:
+    """`<run>/<role>`, or the full name `ensure` printed, as (run, role)."""
+    parts = name.split("/")
+    if len(parts) not in (2, 3):
+        raise PeerError(f"Invalid peer name {name!r}: expected <run>/<role>", EXIT_USAGE)
+    run, role = parts[-2], re.sub(r"-\d+$", "", parts[-1])
+    validate_name_part(run, "run")
+    validate_name_part(role, "role")
+    return run, role
 
 
 def normalize_root(root_arg: str) -> Path:
@@ -180,7 +193,7 @@ def parse_frontmatter(text: str, spec_path: Path) -> dict[str, str]:
     return fields
 
 
-def parse_spec(run: str, spec_path: Path) -> PeerSpec:
+def parse_spec(root: Path, run: str, spec_path: Path) -> PeerSpec:
     validate_name_part(run, "run")
     role = spec_path.stem
     validate_name_part(role, "role")
@@ -236,7 +249,7 @@ def parse_spec(run: str, spec_path: Path) -> PeerSpec:
     return PeerSpec(
         run=run,
         role=role,
-        name=f"{run}-{role}",
+        name=f"{run_label(root, run)}/{role}",
         path=resolved_spec,
         model=model,
         effort=effort,
@@ -399,14 +412,23 @@ def row_matches_session_id(row: dict[str, Any], session_id: str) -> bool:
     return session_id in candidates
 
 
+def background_rows(rows: list[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
+    return [r for r in rows if r.get("kind", "background") == "background" and same_path(r.get("cwd"), root)]
+
+
 def matching_peer_rows(rows: list[dict[str, Any]], name: str, root: Path) -> list[dict[str, Any]]:
-    result = []
-    for row in rows:
-        if row.get("kind", "background") != "background":
-            continue
-        if row.get("name") == name and same_path(row.get("cwd"), root):
-            result.append(row)
-    return result
+    """This folder's rows for a peer, whatever number `free_name` gave it."""
+    wanted = re.compile(re.escape(name) + r"(-\d+)?")
+    return [r for r in background_rows(rows, root) if wanted.fullmatch(str(r.get("name")))]
+
+
+def free_name(name: str, rows: list[dict[str, Any]], root: Path) -> str:
+    """A name is also the address for messages, and a stopped session comes back under its own."""
+    taken = {row.get("name") for row in rows if not same_path(row.get("cwd"), root)}
+    free, number = name, 2
+    while free in taken:
+        free, number = f"{name}-{number}", number + 1
+    return free
 
 
 def find_transcript(root: Path, row: dict[str, Any]) -> Path | None:
@@ -697,6 +719,17 @@ def collect_ids(rows: list[dict[str, Any]]) -> set[str]:
     return ids
 
 
+def peer_rows(
+    spec: PeerSpec, rows: list[dict[str, Any]], root: Path
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(the pinned session's rows, this peer's other rows). A pinned peer keeps the name it was started with."""
+    targets = [r for r in background_rows(rows, root) if spec.session_id and row_matches_session_id(r, spec.session_id)]
+    others = [r for r in matching_peer_rows(rows, spec.name, root) if r not in targets]
+    if targets:
+        spec.name = str(targets[0].get("name") or spec.name)
+    return targets, others
+
+
 def ensure_spec(
     spec: PeerSpec,
     root: Path,
@@ -710,14 +743,8 @@ def ensure_spec(
                     f"Peer {spec.name} session {spec.session_id} is in another cwd: {row.get('cwd')}",
                     EXIT_USAGE,
                 )
-    matched = matching_peer_rows(rows, spec.name, root)
-    if spec.session_id:
-        target_rows = [r for r in matched if row_matches_session_id(r, spec.session_id)]
-        other_rows = [r for r in matched if not row_matches_session_id(r, spec.session_id)]
-    else:
-        target_rows = []
-        other_rows = matched
-
+    target_rows, other_rows = peer_rows(spec, rows, root)
+    matched = target_rows + other_rows
     live_others = [r for r in other_rows if row_has_pid(r)]
     live_targets = [r for r in target_rows if row_has_pid(r)]
     if live_others or len(live_targets) > 1:
@@ -725,10 +752,12 @@ def ensure_spec(
             f"Ambiguous live duplicate for peer {spec.name} in {root}",
             EXIT_USAGE,
         )
+    if not target_rows:
+        spec.name = free_name(spec.name, rows, root)
 
     emitted: list[dict[str, Any]] = [
         {
-            "name": spec.name,
+            "name": other.get("name"),
             "id": row_id(other),
             "pid": None,
             "action": "leftover",
@@ -899,7 +928,7 @@ def load_run_specs(run: str, root: Path) -> tuple[list[PeerSpec], list[tuple[str
     errors: list[tuple[str, str, int]] = []
     for p in spec_paths:
         try:
-            spec = parse_spec(run, p)
+            spec = parse_spec(root, run, p)
             if spec.agent == "a2a-peer" and not has_a2a_peer_agent(root):
                 raise PeerError(
                     f"Refusing to start or respawn {spec.name}: a2a-peer.md not found in "
@@ -917,28 +946,6 @@ def load_run_specs(run: str, root: Path) -> tuple[list[PeerSpec], list[tuple[str
             continue
         specs.append(spec)
     return specs, errors
-
-
-def find_spec_for_name(name: str, root: Path) -> PeerSpec | None:
-    peers_dir = root / ".claude" / "peers"
-    if not peers_dir.is_dir():
-        return None
-    for run_dir in sorted(peers_dir.iterdir()):
-        if not run_dir.is_dir():
-            continue
-        run = run_dir.name
-        if not NAME_PART_RE.fullmatch(run):
-            continue
-        prefix = f"{run}-"
-        if not name.startswith(prefix):
-            continue
-        role = name[len(prefix) :]
-        if not ROLE_RE.fullmatch(role):
-            continue
-        candidate = run_dir / f"{role}.md"
-        if candidate.is_file():
-            return parse_spec(run, candidate)
-    return None
 
 
 def cmd_ensure(args: argparse.Namespace) -> int:
@@ -990,27 +997,26 @@ def cmd_ensure(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
-    validate_full_name(args.name)
-    spec = find_spec_for_name(args.name, root)
+    run, role = split_peer_name(args.name)
+    spec_path = root / ".claude" / "peers" / run / f"{role}.md"
+    spec = parse_spec(root, run, spec_path) if spec_path.is_file() else None
     rows = list_agents(root)
-    matched = matching_peer_rows(rows, args.name, root)
 
-    if spec is not None and spec.session_id:
-        target_rows = [r for r in matched if row_matches_session_id(r, spec.session_id)]
-        other_rows = [r for r in matched if not row_matches_session_id(r, spec.session_id)]
-    elif spec is not None:
-        # Spec without session_id: any live row is an ambiguous duplicate; dead rows are leftovers.
-        target_rows = []
-        other_rows = matched
+    if spec is not None:
+        # Without a session_id, any live row is an ambiguous duplicate and dead rows are leftovers.
+        target_rows, other_rows = peer_rows(spec, rows, root)
+        name = spec.name
     else:
-        target_rows = matched
-        other_rows = []
+        name = f"{run_label(root, run)}/{role}"
+        target_rows, other_rows = matching_peer_rows(rows, name, root), []
+        if target_rows:
+            name = str(target_rows[0].get("name"))
 
     live_others = [r for r in other_rows if row_has_pid(r)]
     live_targets = [r for r in target_rows if row_has_pid(r)]
     if live_others or len(live_targets) > 1:
         raise PeerError(
-            f"Ambiguous live duplicate for peer {args.name} in {root}",
+            f"Ambiguous live duplicate for peer {name} in {root}",
             EXIT_USAGE,
         )
 
@@ -1020,7 +1026,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "name": args.name,
+                    "name": name,
                     "id": row_id(dead_row) if dead_row else None,
                     "pid": None,
                     "status": state,
@@ -1037,7 +1043,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "name": args.name,
+                    "name": name,
                     "id": row_id(target),
                     "pid": target["pid"],
                     "status": "waiting",
@@ -1051,7 +1057,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if status not in ("idle", "busy"):
         raise PeerError(
-            f"Unexpected status {status!r} for live peer {args.name}",
+            f"Unexpected status {status!r} for live peer {name}",
             EXIT_ERROR,
         )
 
@@ -1064,7 +1070,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(
                 json.dumps(
                     {
-                        "name": args.name,
+                        "name": name,
                         "id": row_id(target),
                         "pid": target["pid"],
                         "status": status,
@@ -1073,20 +1079,20 @@ def cmd_status(args: argparse.Namespace) -> int:
                 )
             )
             print(
-                f"Peer {args.name} lost tool restrictions and must be replaced",
+                f"Peer {name} lost tool restrictions and must be replaced",
                 file=sys.stderr,
             )
             return EXIT_MISSING
         if mode is not None and mode != EXPECTED_PERMISSION_MODE:
             raise PeerError(
-                f"Peer {args.name} has permission mode {mode!r}, expected {EXPECTED_PERMISSION_MODE!r}",
+                f"Peer {name} has permission mode {mode!r}, expected {EXPECTED_PERMISSION_MODE!r}",
                 EXIT_USAGE,
             )
 
     print(
         json.dumps(
             {
-                "name": args.name,
+                "name": name,
                 "id": row_id(target),
                 "pid": target["pid"],
                 "status": status,
@@ -1105,6 +1111,15 @@ def remove_run_dir(run_dir: Path) -> None:
         pass  # Not empty: other runs keep their folders in .claude/peers.
 
 
+def pinned_sessions(spec_path: Path) -> list[str]:
+    """Read loosely: a spec that no longer parses must still let its peer be stopped."""
+    try:
+        head = spec_path.read_bytes().decode("utf-8", errors="replace").split("\n---", 1)[0]
+    except OSError:
+        return []
+    return re.findall(r"^session_id:[ \t]*(\S+)", head, re.M)
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
     validate_name_part(args.run, "run")
@@ -1115,7 +1130,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
-    exact_names: set[str] = set()
+    names: list[str] = []
+    pinned: set[str] = set()
     exit_codes: list[int] = []
     for p in spec_paths:
         try:
@@ -1124,9 +1140,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
             print(f"{p.name}: {exc.message}", file=sys.stderr)
             exit_codes.append(exc.exit_code)
             continue
-        exact_names.add(f"{args.run}-{p.stem}")
+        names.append(f"{run_label(root, args.run)}/{p.stem}")
+        pinned.update(pinned_sessions(p))
 
-    if not exact_names:
+    if not names:
         if args.remove and not exit_codes:
             remove_run_dir(run_dir)
         return worst_exit_code(exit_codes)
@@ -1138,12 +1155,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
         exit_codes.append(exc.exit_code)
         return worst_exit_code(exit_codes)
 
-    for row in rows:
-        if row.get("kind", "background") != "background":
+    by_name = [row for name in names for row in matching_peer_rows(rows, name, root)]
+    for row in background_rows(rows, root):
+        if row not in by_name and not any(row_matches_session_id(row, pin) for pin in pinned):
             continue
         name = row.get("name")
-        if name not in exact_names or not same_path(row.get("cwd"), root):
-            continue
         tid = row_id(row)
         was_live = row_has_pid(row)
         if was_live:
@@ -1211,7 +1227,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ensure.set_defaults(func=cmd_ensure)
 
     p_status = sub.add_parser("status", help="Inspect a single peer without modifying it.")
-    p_status.add_argument("name", help="Exact peer name (<run>-<role>)")
+    p_status.add_argument("name", help="<run>/<role>, or the full name ensure printed")
     p_status.add_argument("--root", required=True, help="Project root directory")
     p_status.set_defaults(func=cmd_status)
 
