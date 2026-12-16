@@ -56,7 +56,7 @@ Reply with SendMessage to this message's "from"; start with RESULT Q<n>
 
 - **Only `REQUEST` messages receive replies.** Peers ignore notices, acknowledgements, and non-request messages to stop ping-pong.
 - **Match a reply by its start, `RESULT Q<n>`.** The answer may follow on the same line; small models put it there even when told not to.
-- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check in every kind of session (next `/loop` tick in relay; otherwise one-shot `CronCreate`, or `ScheduleWakeup` in a `--bg` session), re-armed while the request is open. Once `RESULT Q<n>` is in, cancel a cron check with `CronDelete`.
+- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check in every kind of session (next `/loop` tick in relay; otherwise one-shot `CronCreate`, or `ScheduleWakeup` in a `--bg` session), re-armed while the request is open. Once `RESULT Q<n>` is in, `CronDelete` the one-shot you armed for it, and only that one.
 
 ### Recovery ladder
 
