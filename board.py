@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True  # the next import would leave a __pycache__ in the user's skills folder
+
 from peer import (
     EXIT_ERROR,
     EXIT_OK,
