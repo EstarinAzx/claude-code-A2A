@@ -510,9 +510,12 @@ def wait_for_transcript_info(
     while True:
         transcript = find_transcript(root, row)
         if transcript is not None:
-            # `since` = (transcript, size) taken before a respawn: only entries written after it count.
+            # `since` = (transcript, size) taken before a respawn: only entries written after it count,
+            # except the permission mode: a respawn keeps the session's launch flags and writes no new entry.
             offset = since[1] if since is not None and transcript == since[0] else 0
             info = inspect_transcript(transcript, offset)
+            if offset and info.last_permission_mode is None:
+                info.last_permission_mode = inspect_transcript(transcript).last_permission_mode
             last_info = info
             if (not require_permission_mode or info.last_permission_mode is not None) and (
                 not require_route or info.last_api_route_provider is not None
@@ -1094,6 +1097,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def remove_run_dir(run_dir: Path) -> None:
+    shutil.rmtree(run_dir)
+    try:
+        run_dir.parent.rmdir()
+    except OSError:
+        pass  # Not empty: other runs keep their folders in .claude/peers.
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
     validate_name_part(args.run, "run")
@@ -1117,7 +1128,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     if not exact_names:
         if args.remove and not exit_codes:
-            shutil.rmtree(run_dir)
+            remove_run_dir(run_dir)
         return worst_exit_code(exit_codes)
 
     try:
@@ -1176,7 +1187,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         )
 
     if args.remove and not exit_codes:
-        shutil.rmtree(run_dir)
+        remove_run_dir(run_dir)
 
     return worst_exit_code(exit_codes)
 

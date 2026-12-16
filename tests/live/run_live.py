@@ -1025,6 +1025,7 @@ Reply only to incoming REQUEST messages using SendMessage to the incoming messag
             }
 
             # Phase 3: ensure (respawn) + carried measurement #1 (api-request-route timing)
+            stopped_len = len(read_jsonl(peer_tp))  # taken after the stop, which writes a route entry of its own
             ens2 = self.peer_cmd(["ensure", run, "--wait", "60"], folder=folder)
             if ens2.returncode != 0:
                 return {"status": "fail", "summary": f"Respawn ensure failed: {ens2.stderr.strip()}"}
@@ -1033,11 +1034,12 @@ Reply only to incoming REQUEST messages using SendMessage to the incoming messag
             if not respawn_rec or respawn_rec.get("action") != "respawned":
                 return {"status": "fail", "summary": f"Expected action='respawned', got: {ens2_recs}"}
 
-            new_routes_at_return = [r for r in extract_api_routes(read_jsonl(peer_tp)) if r["index"] >= pre_stop_len]
+            new_routes_at_return = [r for r in extract_api_routes(read_jsonl(peer_tp)) if r["index"] >= stopped_len]
             time.sleep(2.0)
-            new_routes_after_2s = [r for r in extract_api_routes(read_jsonl(peer_tp)) if r["index"] >= pre_stop_len]
+            new_routes_after_2s = [r for r in extract_api_routes(read_jsonl(peer_tp)) if r["index"] >= stopped_len]
             self.carried_measurements["respawn_api_request_route_timing"] = {
                 "pre_stop_line_count": pre_stop_len,
+                "stopped_line_count": stopped_len,
                 "pre_stop_route_count": len(pre_stop_routes),
                 "new_routes_immediately_at_ensure_return": new_routes_at_return,
                 "new_routes_2s_after_ensure_before_first_turn": new_routes_after_2s,
