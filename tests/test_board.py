@@ -348,16 +348,25 @@ class TestLegSettles(BoardTestBase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(self.calls("rm"), [])
 
-        with self.subTest("non-state markdown in worktree does not block cleanup"):
+        with self.subTest("a project deeper in the worktree keeps its rows"):
+            app = self.root / ".claude" / "worktrees" / "deep-wt" / "packages" / "app"
+            self.write_state(path=app / "docs" / "relay" / f"{RUN}.md", leg=2)
+            self.write_history({"leg": 2, "session": "deep0002-sid", "started": 1}, path=self.root / "docs" / "relay" / f"{RUN}.legs.jsonl")
+            self.set_stub_state(rows=[self.leg_row(f"app/{RUN}/main2", "deep0002", "done", cwd=app)])
+            proc = self.board("--leg", "4", "--done", "done", session="s4")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(self.calls("rm"), [])
+
+        with self.subTest("a state file that is being rewritten still counts"):
             tree = self.root / ".claude" / "worktrees" / "plain-wt"
             doc = tree / "docs" / "relay" / f"{RUN}.md"
             doc.parent.mkdir(parents=True, exist_ok=True)
-            doc.write_text("# plain notes\n", encoding="utf-8")
+            doc.write_text("---\nbody: /preset ticket-loop\n", encoding="utf-8")
             self.write_history({"leg": 2, "session": "plai0002-sid", "started": 1}, path=self.root / "docs" / "relay" / f"{RUN}.legs.jsonl")
             self.set_stub_state(rows=[self.leg_row(f"plain-wt/{RUN}/leg2", "plai0002", "done", cwd=tree)])
             proc = self.board("--leg", "4", "--done", "done", session="s4")
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(self.calls("rm"), [["rm", "plai0002"]])
+            self.assertEqual(self.calls("rm"), [])
 
     def test_old_runs_done_row_does_not_reappear_in_new_runs_history(self) -> None:
         old_row = self.leg_row(f"project/{RUN}/leg2", "oldleg02", "done")

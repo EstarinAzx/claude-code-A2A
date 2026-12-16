@@ -54,12 +54,13 @@ QUIET_LIMIT = 12 * 3600  # seconds without a change after which the progress row
 LAST_NOTE_WAIT = 120  # relay marks the run stopped before its last leg leaves its note
 
 
+def state_paths(root: Path, name: str) -> tuple[Path, Path]:
+    return root / "docs" / "relay" / f"{name}.md", root / ".claude" / "relay" / f"{name}.md"
+
+
 def state_path(root: Path, name: str) -> Path | None:
     """Relay's state file for this run: docs/relay/ or .claude/relay/, whichever was written last."""
-    valid = [
-        p for p in (root / "docs" / "relay" / f"{name}.md", root / ".claude" / "relay" / f"{name}.md")
-        if "body" in read_fields(p)
-    ]
+    valid = [p for p in state_paths(root, name) if "body" in read_fields(p)]
     # max() keeps the first item on a tie, so docs/relay/ wins when mtimes match.
     return max(valid, key=lambda p: p.stat().st_mtime_ns) if valid else None
 
@@ -196,7 +197,7 @@ def own_session() -> str:
 
 
 def in_project(row: dict[str, Any], run: Run) -> bool:
-    """In the root, or in a worktree under it without its own state file for this run."""
+    """In the root, or in a worktree under it that has no state file of its own for this run."""
     cwd = row.get("cwd")
     if row.get("kind", "background") != "background" or not cwd:
         return False
@@ -204,8 +205,13 @@ def in_project(row: dict[str, Any], run: Run) -> bool:
     if same_path(resolved, run.root):
         return True
     worktrees = run.root / ".claude" / "worktrees"
-    worktree = next((p for p in (resolved, *resolved.parents) if same_path(p.parent, worktrees)), None)
-    return worktree is not None and state_path(worktree, run.name) is None
+    for folder in (resolved, *resolved.parents):
+        # Any file of that name counts: a state file that is being rewritten looks broken for a moment.
+        if any(path.exists() for path in state_paths(folder, run.name)):
+            return False
+        if same_path(folder.parent, worktrees):
+            return True
+    return False
 
 
 def leg_rows(run: Run, rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
