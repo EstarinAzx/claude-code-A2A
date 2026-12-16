@@ -1094,6 +1094,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def remove_run_dir(run_dir: Path) -> None:
+    shutil.rmtree(run_dir)
+    try:
+        run_dir.parent.rmdir()
+    except OSError:
+        pass  # Not empty: other runs keep their folders in .claude/peers.
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
     validate_name_part(args.run, "run")
@@ -1117,7 +1125,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     if not exact_names:
         if args.remove and not exit_codes:
-            shutil.rmtree(run_dir)
+            remove_run_dir(run_dir)
         return worst_exit_code(exit_codes)
 
     try:
@@ -1176,7 +1184,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         )
 
     if args.remove and not exit_codes:
-        shutil.rmtree(run_dir)
+        remove_run_dir(run_dir)
 
     return worst_exit_code(exit_codes)
 

@@ -51,11 +51,13 @@ Reply with SendMessage to this message's "from"; first line RESULT Q<n>
 ```
 
 - **Only `REQUEST` messages receive replies.** Peers ignore notices, acknowledgements, and non-request messages to stop ping-pong.
-- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check (next `/loop` tick in relay; `ScheduleWakeup` or one-shot `CronCreate` in vibe, re-armed while the request is open).
+- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check in every kind of session (next `/loop` tick in relay; otherwise one-shot `CronCreate`, or `ScheduleWakeup` in a `--bg` session), re-armed while the request is open.
 
 ### Recovery ladder
 
-When woken without `RESULT Q<n>`, check `peer.py status <name> --root <root>` first:
+Expect one idle notice per `REQUEST`, right after its `RESULT` and often once `Q<n+1>` is already out. It belongs to the answered `Q<n>`: end the turn. A wake check whose request is already answered ends the turn too.
+
+Otherwise, when woken without `RESULT Q<n>`, check `peer.py status <name> --root <root>` first:
 
 1. **Busy (`exit 0`, `pid` present, `status: "busy"`)** — keep waiting. Re-check on backoff **10 min → 30 min → 60 min** up to a per-request ceiling (default **2 h**), then report `"needs a human"`. Leave a busy peer alone; never re-ask or replace it.
 2. **Waiting (`exit 3`, `status: "waiting"`)** — report `"needs a human"` with `waitingFor`; hold off sending.
@@ -91,7 +93,7 @@ When woken without `RESULT Q<n>`, check `peer.py status <name> --root <root>` fi
 ## Measured gotchas (Claude Code 2.1.347)
 
 - **Scheduling in `--bg` sessions:** both `ScheduleWakeup` and one-shot `CronCreate` wake idle `--bg` sessions. `ScheduleWakeup` enforces a 60 s minimum and snaps to minute boundaries.
-- **No auto-respawn on send:** `SendMessage` to a stopped peer returns `{"success": false, "message": "No agent named '...' is reachable..."}` and leaves it stopped. Always call `peer.py ensure` first.
+- **Sending starts nothing:** `SendMessage` to a stopped or never-spawned peer returns `{"success": false, "message": "No agent named '...' is reachable..."}`. Always call `peer.py ensure` first. If you only have a peer's name, its row in `claude agents --json --all` shows its root as `cwd`; no row means no such peer, so ask for its root or write it a spec.
 - **Idle stop (>70 min) and respawn enforcement:** idle `--bg` peers stop automatically (`pid` clears, `state: "done"`; verified at 72 min). `peer.py ensure` respawns them with conversation memory intact and `a2a-peer` read-only tool enforcement preserved (verified on both stop/respawn and 72-min idle respawn via post-respawn `api-request` `shapeHash` tool-list checks).
 - **Crash auto-restart:** hard-killing a `--bg` peer triggers the native supervisor to auto-restart it in ~12–14 s (keeping memory; verified by the restarted peer answering the original `REQUEST Q2` with its stored nonce after retrying the interrupted tool call). Always check `peer.py status` before treating a peer as dead.
 - **Dead-peer recovery (5c):** stopping a busy `--bg` peer with `peer.py stop` (`claude stop`) leaves it stopped without supervisor auto-restart (the interrupted in-flight request is dropped rather than auto-retried). The dead-peer recovery branch (`ScheduleWakeup` wake → `peer.py status` exit `4` → `peer.py ensure` `action: "respawned"` → single `REQUEST Q2B` → `RESULT Q2B` with stored memory) was verified live in check 5c: **89.1 s** from stop to `RESULT Q2B` (including the 60 s cron-aligned wake wait) and **11.7 s** from scheduled wake to `RESULT Q2B` (`ensure` respawn took ~2.1 s).

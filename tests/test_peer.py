@@ -1304,6 +1304,25 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         )
         self.assertFalse(spec_worker.parent.exists())
 
+    def test_stop_remove_drops_peers_folder_only_with_its_last_run(self) -> None:
+        peers_dir = self.root / ".claude" / "peers"
+        for last_run_has_spec in (True, False):  # False takes cmd_stop's no-spec early return
+            with self.subTest(last_run_has_spec=last_run_has_spec):
+                self.write_spec("relay-first", "advisor")
+                if last_run_has_spec:
+                    self.write_spec("relay-last", "advisor")
+                else:
+                    (peers_dir / "relay-last").mkdir()
+
+                proc = self.run_peer(["stop", "relay-first", "--root", str(self.root), "--remove"])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual([p.name for p in peers_dir.iterdir()], ["relay-last"])
+
+                proc = self.run_peer(["stop", "relay-last", "--root", str(self.root), "--remove"])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertFalse(peers_dir.exists())
+                self.assertTrue(peers_dir.parent.is_dir())
+
     def test_restriction_phrase_in_conversation_content_does_not_replace_peer(self) -> None:
         # Review M1: a peer that reads or is sent the phrase must keep running with its memory.
         sid = "cc669807-8e93-48ea-ac08-d537d4f53a46"
