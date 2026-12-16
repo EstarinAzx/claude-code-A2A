@@ -474,11 +474,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                             "state": state_name,
                         }
                     ],
-                    respawn_plan={"546015dc": {
-                        "pid": 44001,
-                        "status": "idle",
-                        "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
-                    }},
+                    respawn_plan={"546015dc": {"pid": 44001, "status": "idle"}},
                 )
 
                 proc = self.run_peer(["ensure", "relay-dead", "--root", str(self.root), "--wait", "2"])
@@ -524,7 +520,6 @@ class TestRowShapesAndLiveness(PeerTestBase):
                     "pid": 23824,
                     "status": "idle",
                     "agents_queue": [[pid_without_status_row]],
-                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
                 }
             },
         )
@@ -1003,8 +998,7 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 "7305e8c3": {
                     "pid": 74501,
                     "status": "idle",
-                    # A real respawn writes its own boot permission-mode entry before the warning.
-                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl")[:1] + [
+                    "append_transcript_lines": [
                         json.dumps(
                             {
                                 "type": "system",
@@ -1403,26 +1397,33 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 self.assertEqual(self.get_stub_calls(), [])
         self.assertTrue((self.root / ".claude" / "peers" / "a-b" / "c.md").exists())
 
-    def test_respawn_ignores_transcript_entries_from_before_the_respawn(self) -> None:
-        # Review M4: a respawn that writes no fresh boot entries must not pass on the old session's entries.
+    def test_respawn_judges_old_mode_but_not_old_restriction_warning(self) -> None:
+        # Live on 2.1.348: `claude respawn` keeps the session's launch flags and writes no new permission-mode entry.
         sid = "546015dc-d172-4648-b8bb-9617cfe316c8"
-        self.write_spec("relay-stale", "advisor", session_id=sid)
-        self.write_transcript(sid, read_fixture_lines("transcript_bypass_anthropic.jsonl"))
-        self.set_stub_state(
-            rows=[{
-                "id": "546015dc",
-                "sessionId": sid,
-                "name": "relay-stale-advisor",
-                "kind": "background",
-                "cwd": self.resolved_root(),
-                "state": "done",
-            }],
-            respawn_plan={"546015dc": {"pid": 44001, "status": "idle"}},
-        )
-        proc = self.run_peer(["ensure", "relay-stale", "--root", str(self.root), "--wait", "1"])
-        self.assertEqual(proc.returncode, 1, proc.stdout)
-        self.assertIn("Timed out", proc.stderr)
-        self.assertNotIn("respawned", proc.stdout)
+        old_warning = json.dumps({"type": "system", "content": "The agent's tool restrictions no longer apply."})
+        plan_mode = json.dumps({"type": "permission-mode", "permissionMode": "plan"})
+        for appended, code, action in (([], 0, "respawned"), ([plan_mode], 2, None)):
+            with self.subTest(appended=appended):
+                self.write_spec("relay-old", "advisor", session_id=sid)
+                self.write_transcript(sid, [*read_fixture_lines("transcript_bypass_anthropic.jsonl"), old_warning])
+                self.set_stub_state(
+                    rows=[{
+                        "id": "546015dc",
+                        "sessionId": sid,
+                        "name": "relay-old-advisor",
+                        "kind": "background",
+                        "cwd": self.resolved_root(),
+                        "state": "done",
+                    }],
+                    respawn_plan={"546015dc": {
+                        "pid": 44001,
+                        "status": "idle",
+                        "append_transcript_lines": appended,
+                    }},
+                )
+                proc = self.run_peer(["ensure", "relay-old", "--root", str(self.root), "--wait", "1"])
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertEqual([r["action"] for r in self.parse_json_lines(proc.stdout)], [action] if action else [])
 
     def test_wisp_respawn_requires_a_fresh_route_entry(self) -> None:
         # Review M4: the old customEndpoint route must not vouch for a respawn whose own route isn't written yet.
@@ -1586,13 +1587,7 @@ class TestReviewMinors(PeerTestBase):
                     "state": "done",
                 },
             ],
-            respawn_plan={
-                "bbbb2222": {
-                    "pid": 45002,
-                    "status": "idle",
-                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
-                }
-            },
+            respawn_plan={"bbbb2222": {"pid": 45002, "status": "idle"}},
         )
 
         proc = self.run_peer(["ensure", "relay-multi", "--root", str(self.root), "--wait", "2"])

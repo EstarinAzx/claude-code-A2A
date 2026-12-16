@@ -510,9 +510,12 @@ def wait_for_transcript_info(
     while True:
         transcript = find_transcript(root, row)
         if transcript is not None:
-            # `since` = (transcript, size) taken before a respawn: only entries written after it count.
+            # `since` = (transcript, size) taken before a respawn: only entries written after it count,
+            # except the permission mode: a respawn keeps the session's launch flags and writes no new entry.
             offset = since[1] if since is not None and transcript == since[0] else 0
             info = inspect_transcript(transcript, offset)
+            if offset and info.last_permission_mode is None:
+                info.last_permission_mode = inspect_transcript(transcript).last_permission_mode
             last_info = info
             if (not require_permission_mode or info.last_permission_mode is not None) and (
                 not require_route or info.last_api_route_provider is not None
