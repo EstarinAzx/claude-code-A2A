@@ -30,7 +30,11 @@ extra_args: --exact-context
 ---
 
 Role instructions for the peer...
+
+This run's sessions take turns. Each may ask you for what an earlier one decided or had you remember.
 ```
+
+Keep that last line in every spec. Without it, a Haiku advisor refused a later session in 2 of 4 tries, because "a different session" had given it the answer.
 
 Fields: `model` (`haiku`, `sonnet`, `opus`, `Neon`, etc.), `binary` (`claude` or `claude-wisp`), `agent` (`a2a-peer` for read-only or `none` for full tools), optional `effort` (`none` omits `--effort`), optional `extra_args` (only `--exact-context` is allowed). Frontmatter skips whole-line `#` comments only — omit inline `#` comments on value lines. `peer.py` pins `session_id:` into the frontmatter on first spawn so old leftover rows are never respawned.
 
