@@ -491,26 +491,96 @@ class TestNames(PeerTestBase):
 
     def test_stop_finds_an_old_name_through_a_spec_that_no_longer_parses(self) -> None:
         row = self.row("relay-demo-advisor", "ffff6666", pid=5007, status="idle")
-        spec = self.write_spec("demo", "advisor", session_id=row["sessionId"])
+        spec = self.write_spec("relay-demo", "advisor", session_id=row["sessionId"])
         spec.write_bytes(spec.read_bytes().replace(b"model: sonnet", b"model: \xff\xfe broken line"))
         self.set_stub_state(rows=[row])
-        proc = self.run_peer(["stop", "demo", "--root", str(self.root)])
+        proc = self.run_peer(["stop", "relay-demo", "--root", str(self.root)])
         self.assertEqual([(r["id"], r["action"]) for r in self.parse_json_lines(proc.stdout)], [("ffff6666", "stopped")], proc.stderr)
+
+    def test_ensure_reuses_pinned_peer_with_old_name(self) -> None:
+        row = self.row("relay-demo-advisor", "dddd5555", pid=5008, status="idle")
+        self.write_spec("relay-demo", "advisor", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(rows=[row])
+        proc = self.run_peer(["ensure", "relay-demo", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            [(r["name"], r["action"]) for r in self.parse_json_lines(proc.stdout)],
+            [("relay-demo-advisor", "reused")],
+        )
+
+    def test_copied_spec_to_new_role_spawns_its_own_peer(self) -> None:
+        row = self.row("project/ticket-loop/advisor", "aaaa1111", pid=5009, status="idle")
+        spec = self.write_spec("ticket-loop", "advisor", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        (spec.parent / "worker.md").write_text(spec.read_text("utf-8").replace("a2a-peer", "none"), "utf-8")
+        self.set_stub_state(rows=[row], spawn_plan=self.spawn_plan("bbbb2222"))
+        proc = self.run_peer(["ensure", "ticket-loop", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            [(r["name"], r["action"]) for r in self.parse_json_lines(proc.stdout)],
+            [("project/ticket-loop/advisor", "reused"), ("project/ticket-loop/worker", "spawned")],
+        )
+
+    def test_copied_spec_in_another_run_leaves_original_peer_alone(self) -> None:
+        row = self.row("project/ticket-loop/advisor", "aaaa1111", pid=5010, status="idle")
+        self.write_spec("ticket-loop", "advisor", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.write_spec("gauntlet", "advisor", session_id=row["sessionId"])
+        self.set_stub_state(rows=[row])
+        status_proc = self.run_peer(["status", "gauntlet/advisor", "--root", str(self.root)])
+        self.assertEqual(status_proc.returncode, 4, status_proc.stdout)
+        self.assertIsNone(self.parse_json_lines(status_proc.stdout)[0]["id"])
+        stop_proc = self.run_peer(["stop", "gauntlet", "--remove", "--root", str(self.root)])
+        self.assertEqual(stop_proc.returncode, 0, stop_proc.stderr)
+        mutating = [c["argv"] for c in self.get_stub_calls() if c["argv"][:1] in (["stop"], ["rm"])]
+        self.assertEqual(mutating, [])
 
     def test_status_takes_the_printed_name_or_run_and_role(self) -> None:
         row = self.row("project/demo/advisor", "eeee5555", pid=5006, status="busy")
         self.write_spec("demo", "advisor", session_id=row["sessionId"])
         self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
         self.set_stub_state(rows=[row])
-        for name in ("project/demo/advisor", "demo/advisor"):
+        for name in ("project/demo/advisor", "project/demo/advisor-2", "demo/advisor", "demo-advisor"):
             with self.subTest(name=name):
                 proc = self.run_peer(["status", name, "--root", str(self.root)])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.parse_json_lines(proc.stdout)[0]["name"], "project/demo/advisor")
-        for bad in ("demo-advisor", "a/b/c/d", "demo/", "/advisor", "demo/Bad"):
+        for bad in ("a/b/c/d", "demo/", "/advisor", "demo/Bad"):
             with self.subTest(name=bad):
                 proc = self.run_peer(["status", bad, "--root", str(self.root)])
                 self.assertEqual(proc.returncode, 2, proc.stdout)
+
+    def test_status_takes_old_name_printed_by_ensure(self) -> None:
+        row = self.row("vibe-textkit-partner", "dddd4444", pid=5011, status="idle")
+        self.write_spec("vibe-textkit", "partner", session_id=row["sessionId"])
+        self.write_transcript(row["sessionId"], read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(rows=[row])
+        ens = self.run_peer(["ensure", "vibe-textkit", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(ens.returncode, 0, ens.stderr)
+        name = self.parse_json_lines(ens.stdout)[0]["name"]
+        self.assertEqual(name, "vibe-textkit-partner")
+        st = self.run_peer(["status", name, "--root", str(self.root)])
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertEqual(self.parse_json_lines(st.stdout)[0]["name"], "vibe-textkit-partner")
+
+    def test_status_without_spec_uses_live_rows_name(self) -> None:
+        self.set_stub_state(rows=[
+            self.row("project/ticket-loop/advisor-2", "dead0001", state="done"),
+            self.row("project/ticket-loop/advisor", "live0002", pid=5012, status="idle"),
+        ])
+        proc = self.run_peer(["status", "ticket-loop/advisor", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (rec,) = self.parse_json_lines(proc.stdout)
+        self.assertEqual((rec["name"], rec["id"]), ("project/ticket-loop/advisor", "live0002"))
+
+    def test_peer_rows_ignores_pinned_session_in_another_folder(self) -> None:
+        row = self.row("project/ticket-loop/advisor", "other111", cwd=self.other_cwd, pid=5013, status="idle")
+        self.write_spec("ticket-loop", "advisor", session_id=row["sessionId"])
+        self.set_stub_state(rows=[row])
+        proc = self.run_peer(["status", "ticket-loop/advisor", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 4, proc.stdout)
+        self.assertIsNone(self.parse_json_lines(proc.stdout)[0]["id"])
 
 
 class TestRowShapesAndLiveness(PeerTestBase):

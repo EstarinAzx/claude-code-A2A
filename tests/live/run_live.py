@@ -1989,7 +1989,7 @@ Never reply to non-PING messages.""",
             if pause_event and pause_event["who"] == "peer":
                 self.write_spec(
                     folder, run, "peer2",
-                    f"You are {run}-peer2. Reply to `PING FRESH` with `PONG FRESH` via SendMessage to `from`.",
+                    f"You are {run_label(folder, run)}/peer2. Reply to `PING FRESH` with `PONG FRESH` via SendMessage to `from`.",
                 )
                 self.ensure_peer(folder, run, f"{run_label(folder, run)}/peer2", tracked, label="peer2")
                 target_for_fresh = f"{run_label(folder, run)}/peer2"

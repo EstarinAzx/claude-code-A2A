@@ -108,7 +108,7 @@ def run_label(root: Path, run: str) -> str:
 
 def split_peer_name(name: str) -> tuple[str, str]:
     """`<run>/<role>`, or the full name `ensure` printed, as (run, role)."""
-    parts = name.split("/")
+    parts = name.split("/") if "/" in name else name.rsplit("-", 1)  # `<run>-<role>`: started before names were paths
     if len(parts) not in (2, 3):
         raise PeerError(f"Invalid peer name {name!r}: expected <run>/<role>", EXIT_USAGE)
     run, role = parts[-2], re.sub(r"-\d+$", "", parts[-1])
@@ -417,8 +417,9 @@ def background_rows(rows: list[dict[str, Any]], root: Path) -> list[dict[str, An
 
 
 def matching_peer_rows(rows: list[dict[str, Any]], name: str, root: Path) -> list[dict[str, Any]]:
-    """This folder's rows for a peer, whatever number `free_name` gave it."""
-    wanted = re.compile(re.escape(name) + r"(-\d+)?")
+    """This folder's rows for a peer, whatever number `free_name` gave it, or named `<run>-<role>` as in older runs."""
+    older = "-".join(name.split("/")[-2:])
+    wanted = re.compile(rf"{re.escape(name)}(-\d+)?|{re.escape(older)}")
     return [r for r in background_rows(rows, root) if wanted.fullmatch(str(r.get("name")))]
 
 
@@ -723,8 +724,9 @@ def peer_rows(
     spec: PeerSpec, rows: list[dict[str, Any]], root: Path
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(the pinned session's rows, this peer's other rows). A pinned peer keeps the name it was started with."""
-    targets = [r for r in background_rows(rows, root) if spec.session_id and row_matches_session_id(r, spec.session_id)]
-    others = [r for r in matching_peer_rows(rows, spec.name, root) if r not in targets]
+    mine = matching_peer_rows(rows, spec.name, root)
+    targets = [r for r in mine if spec.session_id and row_matches_session_id(r, spec.session_id)]
+    others = [r for r in mine if r not in targets]
     if targets:
         spec.name = str(targets[0].get("name") or spec.name)
     return targets, others
@@ -1010,7 +1012,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         name = f"{run_label(root, run)}/{role}"
         target_rows, other_rows = matching_peer_rows(rows, name, root), []
         if target_rows:
-            name = str(target_rows[0].get("name"))
+            name = str(next((r for r in target_rows if row_has_pid(r)), target_rows[0]).get("name"))
 
     live_others = [r for r in other_rows if row_has_pid(r)]
     live_targets = [r for r in target_rows if row_has_pid(r)]
@@ -1111,15 +1113,6 @@ def remove_run_dir(run_dir: Path) -> None:
         pass  # Not empty: other runs keep their folders in .claude/peers.
 
 
-def pinned_sessions(spec_path: Path) -> list[str]:
-    """Read loosely: a spec that no longer parses must still let its peer be stopped."""
-    try:
-        head = spec_path.read_bytes().decode("utf-8", errors="replace").split("\n---", 1)[0]
-    except OSError:
-        return []
-    return re.findall(r"^session_id:[ \t]*(\S+)", head, re.M)
-
-
 def cmd_stop(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
     validate_name_part(args.run, "run")
@@ -1131,7 +1124,6 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
     names: list[str] = []
-    pinned: set[str] = set()
     exit_codes: list[int] = []
     for p in spec_paths:
         try:
@@ -1141,7 +1133,6 @@ def cmd_stop(args: argparse.Namespace) -> int:
             exit_codes.append(exc.exit_code)
             continue
         names.append(f"{run_label(root, args.run)}/{p.stem}")
-        pinned.update(pinned_sessions(p))
 
     if not names:
         if args.remove and not exit_codes:
@@ -1155,10 +1146,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         exit_codes.append(exc.exit_code)
         return worst_exit_code(exit_codes)
 
-    by_name = [row for name in names for row in matching_peer_rows(rows, name, root)]
-    for row in background_rows(rows, root):
-        if row not in by_name and not any(row_matches_session_id(row, pin) for pin in pinned):
-            continue
+    for row in [row for name in names for row in matching_peer_rows(rows, name, root)]:
         name = row.get("name")
         tid = row_id(row)
         was_live = row_has_pid(row)
