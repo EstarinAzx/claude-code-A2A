@@ -142,15 +142,19 @@ def duration(entry: dict[str, Any]) -> str:
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h {minutes % 60:02d}m"
 
 
+def entry_time(entry: dict[str, Any]) -> float:
+    when = entry.get("started") if entry.get("started") is not None else entry.get("ended")
+    return 0 if when is None else when
+
+
 def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | None = None) -> tuple[list[str], str]:
     """The run as a tree, and the one line that sums it up. Reads relay's files and never lists sessions."""
     state, history = (read_fields(run.state_file) if state is None else state), read_history(run)
     stopped = state.get("stop") == "true"
     number = int(state["leg"]) if state.get("leg", "").isdigit() else max((e["leg"] for e in history), default=0)
-    current = None
-    if not stopped:
-        current = next((e for e in reversed(history) if e["leg"] == number and "did" not in e), None)
-    past = sorted((e for e in history if e is not current), key=lambda e: (e["leg"], e.get("started", 0)), reverse=True)
+    ordered = [e for _, e in sorted(enumerate(history), key=lambda p: (p[1]["leg"], entry_time(p[1]), p[0]), reverse=True)]
+    current = None if stopped else next((e for e in ordered if e["leg"] == number and "did" not in e), None)
+    past = [e for e in ordered if e is not current]
     done = [e for e in past if "did" in e]
 
     items: list[tuple[str, str]] = []
@@ -182,32 +186,30 @@ def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | No
     return tree, f"leg {number} · " + (f"{len(done)} done{last_note}" if done else "nothing handed off yet")
 
 
-def own_session(run: Run, leg: int) -> str:
-    """This session's id. SKILL.md's one-liner for nested hosts unsets it, and then the leg's own row has it."""
+def own_session() -> str:
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if session:
-        return session
-    rows = [
-        r for r, n in leg_rows(run, list_agents(run.root))
-        if n == leg and r.get("state") not in SETTLED and same_path(r.get("cwd"), run.root)
-    ]
-    if len(rows) != 1:
-        raise PeerError("CLAUDE_CODE_SESSION_ID is not set, and no single live row is this leg's", EXIT_ERROR)
-    return str(rows[0].get("sessionId"))
+    if not session:
+        raise PeerError("CLAUDE_CODE_SESSION_ID is not set", EXIT_ERROR)
+    return session
 
 
-def in_project(row: dict[str, Any], root: Path) -> bool:
-    """In the root, or in a worktree Claude Code moved a background session into."""
+def in_project(row: dict[str, Any], run: Run) -> bool:
+    """In the root, or in a worktree under it without its own state file for this run."""
     cwd = row.get("cwd")
     if row.get("kind", "background") != "background" or not cwd:
         return False
-    return same_path(cwd, root) or any(same_path(parent, root / ".claude" / "worktrees") for parent in Path(cwd).parents)
+    resolved = Path(os.path.realpath(os.path.abspath(str(cwd))))
+    if same_path(resolved, run.root):
+        return True
+    worktrees = run.root / ".claude" / "worktrees"
+    worktree = next((p for p in (resolved, *resolved.parents) if same_path(p.parent, worktrees)), None)
+    return worktree is not None and state_path(worktree, run.name) is None
 
 
 def leg_rows(run: Run, rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
     """Rows named <any>/<run>/leg<n> in this project."""
     wanted = re.compile(rf"[^/]+/{re.escape(run.name)}/leg(\d+)")
-    found = ((row, wanted.fullmatch(str(row.get("name")))) for row in rows if in_project(row, run.root))
+    found = ((row, wanted.fullmatch(str(row.get("name")))) for row in rows if in_project(row, run))
     return [(row, int(m[1])) for row, m in found if m]
 
 
@@ -229,7 +231,7 @@ def start_progress_row(run: Run, rows: list[dict[str, Any]]) -> None:
 
 
 def leg_starts(run: Run, leg: int) -> None:
-    history, session = read_history(run), own_session(run, leg)
+    session, history = own_session(), read_history(run)
     if leg == 1 and any(entry["leg"] > 1 or entry.get("over") for entry in history):  # a new run on a used name
         assert run.history_file is not None
         run.history_file.unlink()
@@ -240,9 +242,9 @@ def leg_starts(run: Run, leg: int) -> None:
 
 
 def leg_settles(run: Run, leg: int, did: str) -> None:
-    state = read_fields(run.state_file)
+    session, state = own_session(), read_fields(run.state_file)
     entry: dict[str, Any] = {
-        "leg": leg, "session": own_session(run, leg), "ended": time.time(), "did": one_line(did) or "no note",
+        "leg": leg, "session": session, "ended": time.time(), "did": one_line(did) or "no note",
     }
     if state.get("stop") == "true" and state.get("stop_reason") == "goal_complete":
         entry["over"] = True
@@ -292,11 +294,7 @@ def watch(run: Run) -> None:
                 state_sig = sig if "body" in state else None
             missing = 0 if "body" in state else missing + 1
             stopped = state.get("stop") == "true"
-            latest = max(
-                enumerate(read_history(run)),
-                key=lambda p: (p[1]["leg"], p[1].get("started", p[1].get("ended", 0)), p[0]),
-                default=None,
-            )
+            latest = max(enumerate(read_history(run)), key=lambda p: (p[1]["leg"], entry_time(p[1]), p[0]), default=None)
             noted = latest is not None and "did" in latest[1]
             width, height = shutil.get_terminal_size((100, 30))
             tree, summary = describe(run, legs_shown=(height - 12 - len(peer_specs(run, state))) // 2, state=state)
