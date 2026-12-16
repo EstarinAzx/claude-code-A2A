@@ -423,7 +423,7 @@ class TestNames(PeerTestBase):
         cases = [
             ("D:/work/textkit", "ticket-loop", "textkit/ticket-loop"),
             ("D:/work/claude cli a2a", "ticket-loop", "claude-cli-a2a/ticket-loop"),
-            ("D:/work/autocomplete_extension", "ticket-loop", "autocomplete-ext/ticket-loop"),
+            ("D:/work/spreadsheet_exporter", "ticket-loop", "spreadsheet-expo/ticket-loop"),
             ("D:/work/playground/2", "mvd-tickets", "playground-2/mvd-tickets"),  # "2" alone says nothing
             ("D:/work/My.App", "demo", "my-app/demo"),
             ("D:/work/\u30d7\u30ed\u30b8\u30a7\u30af\u30c8", "demo", "project/demo"),
