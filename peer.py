@@ -42,7 +42,7 @@ def worst_exit_code(codes: list[int]) -> int:
 NAME_PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 # Roles carry no "-": ensure adds "-2" to a name that another folder's session already has.
 ROLE_RE = re.compile(r"^[a-z0-9]{1,63}$")
-RESERVED_ROLE_RE = re.compile(r"^(?:leg[0-9]+|then)$")
+RESERVED_ROLE_RE = re.compile(r"^(?:(?:main|leg)[0-9]+|then)$")
 UNSAFE_CHARS = frozenset('"%!^&|<>\r\n')
 
 ALLOWED_BINARIES = frozenset({"claude", "claude-wisp"})
@@ -96,7 +96,7 @@ def validate_name_part(part: str, label: str) -> None:
         )
     if label == "role" and RESERVED_ROLE_RE.fullmatch(part):
         raise PeerError(
-            f"Reserved role {part!r}: 'leg<digits>' and 'then' are reserved for relay",
+            f"Reserved role {part!r}: 'main<digits>', 'leg<digits>' and 'then' are reserved for relay",
             EXIT_USAGE,
         )
 

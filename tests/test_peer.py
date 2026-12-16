@@ -582,8 +582,8 @@ class TestNames(PeerTestBase):
         self.assertEqual(proc.returncode, 4, proc.stdout)
         self.assertIsNone(self.parse_json_lines(proc.stdout)[0]["id"])
 
-    def test_reserved_leg_and_then_roles_are_refused_by_ensure_status_and_stop(self) -> None:
-        for role in ("leg0", "leg2", "leg12", "then"):
+    def test_reserved_relay_roles_are_refused_by_ensure_status_and_stop(self) -> None:
+        for role in ("main0", "main4", "main12", "leg0", "leg2", "leg12", "then"):
             for form in (f"ticket-loop/{role}", f"project/ticket-loop/{role}", f"project/ticket-loop/{role}-2", f"ticket-loop-{role}"):
                 with self.subTest(cmd="status", form=form):
                     self.set_stub_state(rows=[self.row(f"project/ticket-loop/{role}", "leg00001", pid=5050, status="idle")])
@@ -605,7 +605,7 @@ class TestNames(PeerTestBase):
                     self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
                     self.assertEqual(self.get_stub_calls(), [])
                     self.assertTrue(spec.is_file())
-        for role in ("leg", "legal", "thence"):
+        for role in ("main", "maintainer", "leg", "legal", "thence"):
             with self.subTest(allowed=role):
                 self.set_stub_state(rows=[])
                 proc = self.run_peer(["status", f"ticket-loop/{role}", "--root", str(self.root)])

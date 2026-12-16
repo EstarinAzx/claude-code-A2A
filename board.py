@@ -46,7 +46,7 @@ SETTLED = frozenset({"done", "stopped", "failed"})
 ENDINGS = {
     "goal_complete": "goal reached",
     "user_stopped": "stopped by you",
-    "max_legs": "leg limit reached",
+    "max_legs": "main limit reached",
     "blocked": "blocked",
     "failed": "failed",
 }
@@ -162,7 +162,7 @@ def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | No
     items: list[tuple[str, str]] = []
     if number and not stopped:
         when = time.strftime("started %Y-%m-%d %H:%M", time.localtime(current["started"])) if current else "starting"
-        items.append((f"leg{number}", when))
+        items.append((f"main{number}", when))
     for spec in peer_specs(run, state):
         fields = read_fields(spec)
         tools = "read-only" if fields.get("agent") == "a2a-peer" else "full tools"
@@ -170,22 +170,22 @@ def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | No
 
     tree = [f"{'├─' if past or i < len(items) - 1 else '└─'} {who:<9} {what}" for i, (who, what) in enumerate(items)]
     if past:
-        tree.append(f"└─ {'legs' if stopped else 'handed off'}")
+        tree.append(f"└─ {'mains' if stopped else 'handed off'}")
         shown = past if legs_shown is None else past[: max(1, legs_shown)]
         for i, entry in enumerate(shown):
             last = i == len(shown) - 1 and len(shown) == len(past)
-            tree.append(f"   {'└─' if last else '├─'} leg{entry['leg']:<5} {duration(entry):>8}   {entry.get('did', 'no note')}")
+            tree.append(f"   {'└─' if last else '├─'} main{entry['leg']:<4} {duration(entry):>8}   {entry.get('did', 'no note')}")
             tree.append(f"   {' ' if last else '│'}             claude --resume {entry['session']}")
         if len(shown) < len(past):
             tree.append(f"   └─ {len(past) - len(shown)} earlier, in {run.history_file.name}")
 
     last_note = f" · last: {done[0]['did']}" if done else ""
     if stopped:
-        count = f"{len(done)} leg{'' if len(done) == 1 else 's'} done"
+        count = f"{len(done)} main{'' if len(done) == 1 else 's'} done"
         return tree, f"{ENDINGS.get(state.get('stop_reason', ''), 'stopped')} · {count}{last_note}"
     if not number:
         return tree, f"{len(items)} peer{'' if len(items) == 1 else 's'}"
-    return tree, f"leg {number} · " + (f"{len(done)} done{last_note}" if done else "nothing handed off yet")
+    return tree, f"main {number} · " + (f"{len(done)} done{last_note}" if done else "nothing handed off yet")
 
 
 def own_session() -> str:
@@ -209,8 +209,8 @@ def in_project(row: dict[str, Any], run: Run) -> bool:
 
 
 def leg_rows(run: Run, rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
-    """Rows named <any>/<run>/leg<n> in this project."""
-    wanted = re.compile(rf"[^/]+/{re.escape(run.name)}/leg(\d+)")
+    """Match current main<n> rows and older leg<n> rows in this project."""
+    wanted = re.compile(rf"[^/]+/{re.escape(run.name)}/(?:main|leg)([0-9]+)")
     found = ((row, wanted.fullmatch(str(row.get("name")))) for row in rows if in_project(row, run))
     return [(row, int(m[1])) for row, m in found if m]
 

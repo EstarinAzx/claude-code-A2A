@@ -220,22 +220,36 @@ class TestLegStarts(BoardTestBase):
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
         start_proc = self.board("--leg", "1", session="s1")
         self.assertEqual(start_proc.returncode, 0, start_proc.stderr)
-        self.assertEqual(start_proc.stdout.splitlines(), ["leg 1 · nothing handed off yet"])
+        self.assertEqual(start_proc.stdout.splitlines(), ["main 1 · nothing handed off yet"])
 
         running_done = self.board("--leg", "1", "--done", "step one", session="s1")
         self.assertEqual(running_done.returncode, 0, running_done.stderr)
-        self.assertEqual(running_done.stdout.splitlines(), ["leg 1 · 1 done · last: step one"])
+        self.assertEqual(running_done.stdout.splitlines(), ["main 1 · 1 done · last: step one"])
 
         self.write_state(leg=1, stop="true", stop_reason="goal_complete")
         stopped_done = self.board("--leg", "1", "--done", "all done", session="s1")
         self.assertEqual(stopped_done.returncode, 0, stopped_done.stderr)
         lines = stopped_done.stdout.splitlines()
         self.assertTrue(lines[0].startswith("project/ticket-loop   "), lines)
-        self.assertIn("└─ legs", lines)
-        self.assertEqual(lines[-1], "goal reached · 1 leg done · last: all done")
+        self.assertIn("└─ mains", lines)
+        self.assertEqual(lines[-1], "goal reached · 1 main done · last: all done")
 
 
 class TestLegSettles(BoardTestBase):
+    def test_mixed_names_only_clear_recorded_sessions(self) -> None:
+        self.write_history(
+            {"leg": 1, "session": "old00001-sid", "started": 1},
+            {"leg": 2, "session": "new00002-sid", "started": 2},
+        )
+        self.set_stub_state(rows=[
+            self.leg_row("project/ticket-loop/leg1", "old00001"),
+            self.leg_row("project/ticket-loop/main2", "new00002"),
+            self.leg_row("project/ticket-loop/main2", "unknown2"),
+        ])
+        proc = self.board("--leg", "3", "--done", "ticket 03")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertCountEqual(self.calls("rm"), [["rm", "old00001"], ["rm", "new00002"]])
+
     def test_done_clears_only_older_settled_legs_of_this_run_and_project(self) -> None:
         worktree = self.root / ".claude" / "worktrees" / "leg-1-x"
         worktree.mkdir(parents=True)
@@ -435,16 +449,16 @@ class TestPrintedTree(BoardTestBase):
         self.assertEqual(proc.stdout.splitlines(), [
             f"project/ticket-loop   {self.resolved_root()}",
             "",
-            f"├─ leg3      started {started}",
+            f"├─ main3     started {started}",
             "├─ advisor   haiku, read-only",
             "├─ worker    sonnet, full tools",
             "└─ handed off",
-            "   ├─ leg2       1h 05m   ticket 02: 9/9 tests pass",
+            "   ├─ main2      1h 05m   ticket 02: 9/9 tests pass",
             "   │             claude --resume bbb",
-            "   └─ leg1          10m   ticket 01: 7/7 tests pass",
+            "   └─ main1         10m   ticket 01: 7/7 tests pass",
             "                 claude --resume aaa",
             "",
-            "leg 3 · 2 done · last: ticket 02: 9/9 tests pass",
+            "main 3 · 2 done · last: ticket 02: 9/9 tests pass",
         ])
         self.assertEqual(self.get_stub_calls(), [], "printing must not list or touch sessions")
 
@@ -452,27 +466,27 @@ class TestPrintedTree(BoardTestBase):
         self.write_state(leg=3)
         self.write_history(*self.legs()[:2])
         out = self.board().stdout
-        self.assertIn("├─ leg3      starting", out)
-        self.assertTrue(out.rstrip().endswith("leg 3 · 2 done · last: ticket 02: 9/9 tests pass"), out)
+        self.assertIn("├─ main3     starting", out)
+        self.assertTrue(out.rstrip().endswith("main 3 · 2 done · last: ticket 02: 9/9 tests pass"), out)
 
     def test_first_leg_has_nothing_handed_off(self) -> None:
         self.write_history({"leg": 1, "session": "aaa", "started": 0})
         out = self.board().stdout
-        self.assertRegex(out, r"└─ leg1      started \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+        self.assertRegex(out, r"└─ main1     started \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
         self.assertNotIn("running since", out)
         self.assertNotIn("└─ handed off", out)
-        self.assertTrue(out.rstrip().endswith("\nleg 1 · nothing handed off yet"), out)
+        self.assertTrue(out.rstrip().endswith("\nmain 1 · nothing handed off yet"), out)
 
     def test_finished_and_stopped_runs_say_how_they_ended(self) -> None:
         legs = self.legs()
         legs[2].update(ended=5100, did="ticket 03")
         self.write_history(*legs)
-        for reason, words in (("goal_complete", "goal reached"), ("blocked", "blocked"), ("user_stopped", "stopped by you"), ("", "stopped")):
+        for reason, words in (("goal_complete", "goal reached"), ("blocked", "blocked"), ("user_stopped", "stopped by you"), ("max_legs", "main limit reached"), ("", "stopped")):
             with self.subTest(reason=reason):
                 self.write_state(leg=3, stop="true", stop_reason=reason)
                 out = self.board().stdout
-                self.assertTrue(out.rstrip().endswith(f"{words} · 3 legs done · last: ticket 03"), out)
-                self.assertIn("└─ legs\n   ├─ leg3          10m   ticket 03", out)
+                self.assertTrue(out.rstrip().endswith(f"{words} · 3 mains done · last: ticket 03"), out)
+                self.assertIn("└─ mains\n   ├─ main3         10m   ticket 03", out)
                 self.assertNotIn("started ", out)
 
     def test_crashed_leg_stays_visible_beside_the_one_that_resumed_it(self) -> None:
@@ -480,12 +494,12 @@ class TestPrintedTree(BoardTestBase):
         self.write_history(self.legs()[0], {"leg": 2, "session": "dead", "started": 700}, {"leg": 2, "session": "again", "started": 900})
         out = self.board().stdout
         self.assertEqual(out.count("started "), 1)
-        self.assertRegex(out, r"leg2 +- +no note\n.*claude --resume dead")
+        self.assertRegex(out, r"main2 +- +no note\n.*claude --resume dead")
 
     def test_a_leg_under_a_minute(self) -> None:
         self.write_state(leg=2)
         self.write_history({"leg": 1, "session": "aaa", "started": 0, "ended": 40, "did": "quick"})
-        self.assertIn("leg1          <1m   quick", self.board().stdout)
+        self.assertIn("main1         <1m   quick", self.board().stdout)
 
     def test_run_without_relay_shows_its_peers(self) -> None:
         self.state_file.unlink()
@@ -608,7 +622,7 @@ class TestRelayFolder(BoardTestBase):
         os.utime(self.state_file, ns=(1_700_000_200_000_000_000, 1_700_000_200_000_000_000))
         proc = self.board("--leg", "4", "--done", "closed", session="s4")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.rstrip().splitlines()[-1], "blocked · 1 leg done · last: closed")
+        self.assertEqual(proc.stdout.rstrip().splitlines()[-1], "blocked · 1 main done · last: closed")
         self.assertFalse(new_history.exists())
         self.assertEqual(len(self.history()), 2)
 
@@ -687,8 +701,8 @@ class TestWatch(BoardTestBase):
         out = self.finish(proc)
         self.assertTrue(out.endswith("\n"))
         plain = ANSI_RE.sub("", out)
-        self.assertEqual(plain.rstrip().splitlines()[-1], "goal reached · 1 leg done · last: all done")
-        self.assertIn("leg 1 · nothing handed off yet", plain)
+        self.assertEqual(plain.rstrip().splitlines()[-1], "goal reached · 1 main done · last: all done")
+        self.assertIn("main 1 · nothing handed off yet", plain)
         self.assertIn("Ctrl+Z goes back to the list", plain)
         # Every write ends a line: no moment where the newest output is an unfinished one.
         self.assertNotRegex(out.replace("\r\n", "\n"), r"[^\n]\x1b\[A")
@@ -811,7 +825,7 @@ class TestWatch(BoardTestBase):
         self.assertIsNone(proc.poll(), "the page ended before the leg's new closing note was written")
         self.board("--leg", "3", "--done", "resumed and finished", session="s3")
         out = ANSI_RE.sub("", self.finish(proc))
-        self.assertEqual(out.rstrip().splitlines()[-1], "goal reached · 1 leg done · last: resumed and finished")
+        self.assertEqual(out.rstrip().splitlines()[-1], "goal reached · 1 main done · last: resumed and finished")
 
     def test_a_long_run_fits_a_small_window(self) -> None:
         self.write_spec(RUN, "advisor")
@@ -821,7 +835,7 @@ class TestWatch(BoardTestBase):
         page = ANSI_RE.sub("", out).replace("\r\n", "\n").splitlines()
         self.assertLess(len(page), 24)
         self.assertLess(max(map(len, page)), 80)
-        self.assertIn("leg13", "\n".join(page))
+        self.assertIn("main13", "\n".join(page))
         self.assertRegex("\n".join(page), r"└─ \d+ earlier, in ticket-loop\.legs\.jsonl")
 
     def test_ends_when_the_state_file_is_gone_but_survives_a_rewrite(self) -> None:
@@ -837,8 +851,8 @@ class TestWatch(BoardTestBase):
         self.assertIsNone(proc.poll(), "a file that is being rewritten is not gone")
         self.state_file.unlink()
         out = ANSI_RE.sub("", self.finish(proc))
-        self.assertIn("leg 2 · 1 done · last: one", out)
-        self.assertNotIn("leg 1 ·", out)
+        self.assertIn("main 2 · 1 done · last: one", out)
+        self.assertNotIn("main 1 ·", out)
 
     def test_watch_waits_for_highest_legs_newest_session(self) -> None:
         with self.subTest("late note from earlier leg does not end watch"):
@@ -853,7 +867,7 @@ class TestWatch(BoardTestBase):
             with self.history_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"leg": 2, "session": "s2", "ended": 120, "did": "blocked on key"}) + "\n")
             out = ANSI_RE.sub("", self.finish(proc))
-            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 legs done · last: blocked on key")
+            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 mains done · last: blocked on key")
 
         with self.subTest("earlier session on same highest leg does not end watch"):
             self.write_state(leg=2, stop="true", stop_reason="blocked")
@@ -867,7 +881,7 @@ class TestWatch(BoardTestBase):
             with self.history_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"leg": 2, "session": "s2b", "ended": 240, "did": "second try"}) + "\n")
             out = ANSI_RE.sub("", self.finish(proc))
-            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 legs done · last: second try")
+            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 mains done · last: second try")
 
     def test_tree_and_watch_agree_when_newest_session_has_only_ended(self) -> None:
         with self.subTest("ended-only session beats earlier started session"):
@@ -881,11 +895,11 @@ class TestWatch(BoardTestBase):
             self.write_state(leg=2, stop="true", stop_reason="goal_complete")
             closing = self.board("--leg", "2", "--done", "delivered", session="second-sid")
             self.assertEqual(closing.returncode, 0, closing.stderr)
-            self.assertEqual(closing.stdout.rstrip().splitlines()[-1], "goal reached · 2 legs done · last: delivered")
+            self.assertEqual(closing.stdout.rstrip().splitlines()[-1], "goal reached · 2 mains done · last: delivered")
             self.assertLess(closing.stdout.index("claude --resume second-sid"), closing.stdout.index("claude --resume first"))
 
             watched = ANSI_RE.sub("", self.finish(self.start()))
-            self.assertEqual(watched.rstrip().splitlines()[-1], "goal reached · 2 legs done · last: delivered")
+            self.assertEqual(watched.rstrip().splitlines()[-1], "goal reached · 2 mains done · last: delivered")
             self.assertLess(watched.index("claude --resume second-sid"), watched.index("claude --resume first"))
 
         with self.subTest("later entry wins on equal timestamp tie"):
@@ -895,10 +909,10 @@ class TestWatch(BoardTestBase):
                 {"leg": 2, "session": "second-sid", "ended": 200, "did": "delivered"},
             )
             printed = self.board().stdout
-            self.assertEqual(printed.rstrip().splitlines()[-1], "goal reached · 2 legs done · last: delivered")
+            self.assertEqual(printed.rstrip().splitlines()[-1], "goal reached · 2 mains done · last: delivered")
             self.assertLess(printed.index("claude --resume second-sid"), printed.index("claude --resume first"))
             watched = ANSI_RE.sub("", self.finish(self.start()))
-            self.assertEqual(watched.rstrip().splitlines()[-1], "goal reached · 2 legs done · last: delivered")
+            self.assertEqual(watched.rstrip().splitlines()[-1], "goal reached · 2 mains done · last: delivered")
 
     def test_watch_line_budget_uses_recorded_peers_folder(self) -> None:
         peers_dir = f"relay-{RUN}"
