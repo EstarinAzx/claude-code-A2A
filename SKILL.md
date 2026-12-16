@@ -14,11 +14,11 @@ Persistent named background peers over Claude Code's native `--bg` runtime and `
 
 ## Peer specs and `peer.py`
 
-Install: copy `peer.py`, `board.py` and `SKILL.md` to `~/.claude/skills/a2a/`, and `agents/a2a-peer.md` to `~/.claude/agents/` or `<root>/.claude/agents/`. Below, `peer.py` means `python "$HOME/.claude/skills/a2a/peer.py"`.
+Install: copy `peer.py`, `board.py` and `SKILL.md` to `~/.claude/skills/a2a/`, and `agents/a2a-peer.md` to `~/.claude/agents/` or `<root>/.claude/agents/`. Below, `peer.py` and `board.py` mean `python "$HOME/.claude/skills/a2a/peer.py"` and `python "$HOME/.claude/skills/a2a/board.py"`.
 
 Write one Markdown spec per peer at `<project_root>/.claude/peers/<run>/<role>.md`. `<role>` uses only `a-z` and `0-9`. Keep `<run>` short: `claude agents` shows 40 characters of a name.
 
-`ensure` names the peer `<project>/<run>/<role>`, such as `textkit/ticket-loop/advisor`, and prints that name. Send to exactly what it printed: when another project's session already has the name, yours ends in a number (`advisor-2`).
+`ensure` names the peer `<project>/<run>/<role>`, such as `textkit/ticket-loop/advisor`, and prints that name. Send to the name on the line that has a `pid`: when another project's session already has the name, yours ends in a number (`advisor-2`).
 
 ```markdown
 ---
@@ -54,12 +54,12 @@ On exit `5` (untrusted workspace), stop and ask the user to run `claude` interac
 
 | Command | What it does |
 | --- | --- |
-| `python board.py <run> --root <root>` | Prints the run: the current leg, the peers, and every handed-off leg with what it did and the `claude --resume <id>` that reopens it. Answer "how is the run going?" with this. |
+| `python board.py <run> --root <root>` | Prints the run: the current leg, the peers, and every handed-off leg with what it did and the `claude --resume <id>` that reopens it. Answer "how is the run going?" with this. It can't tell whether that leg is alive or waiting for the user; look at its row in `claude agents --json --all` too. |
 | `python board.py <run> --root <root> --leg <k>` | Leg k starts: notes it and brings up the progress row. |
 | `python board.py <run> --root <root> --leg <k> --done "<note>"` | Leg k has settled: notes what it did, and takes older legs off the list if they're idle and ask nothing. Their conversations stay. |
 
 - For the user: Enter on the progress row opens the same tree, Ctrl+Z leaves it, and Ctrl+S in `claude agents` groups the list by project from then on.
-- It is a display: when it fails, carry on with the work. Decide nothing from `.claude/relay/<run>.legs.jsonl`.
+- It is a display: when it fails, carry on with the work. Decide nothing from `<run>.legs.jsonl` beside relay's state file.
 
 ## REQUEST / RESULT contract
 
