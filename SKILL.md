@@ -16,9 +16,9 @@ Persistent named background peers over Claude Code's native `--bg` runtime and `
 
 Install: copy `peer.py`, `board.py` and `SKILL.md` to `~/.claude/skills/a2a/`, and `agents/a2a-peer.md` to `~/.claude/agents/` or `<root>/.claude/agents/`. Below, `peer.py` and `board.py` mean `python "$HOME/.claude/skills/a2a/peer.py"` and `python "$HOME/.claude/skills/a2a/board.py"`.
 
-Write one Markdown spec per peer at `<project_root>/.claude/peers/<run>/<role>.md`. `<role>` uses only `a-z` and `0-9`. Keep `<run>` short: `claude agents` shows 40 characters of a name.
+Write one Markdown spec per peer at `<project_root>/.claude/peers/<run>/<role>.md`. `<role>` uses only `a-z` and `0-9` (`leg<n>` and `then` are reserved for relay). Keep `<run>` short: `claude agents` shows 40 characters of a name.
 
-`ensure` names the peer `<project>/<run>/<role>`, such as `textkit/ticket-loop/advisor`, and prints that name. Send to the name on the line that has a `pid`: when another project's session already has the name, yours ends in a number (`advisor-2`).
+`ensure` names the peer `<project>/<run>/<role>`, such as `textkit/ticket-loop/advisor`, and prints that name. Send to the name on the line whose `pid` isn't `null`: when another project's session already has the name, yours ends in a number (`advisor-2`).
 
 ```markdown
 ---

@@ -582,6 +582,35 @@ class TestNames(PeerTestBase):
         self.assertEqual(proc.returncode, 4, proc.stdout)
         self.assertIsNone(self.parse_json_lines(proc.stdout)[0]["id"])
 
+    def test_reserved_leg_and_then_roles_are_refused_by_ensure_status_and_stop(self) -> None:
+        for role in ("leg0", "leg2", "leg12", "then"):
+            for form in (f"ticket-loop/{role}", f"project/ticket-loop/{role}", f"project/ticket-loop/{role}-2", f"ticket-loop-{role}"):
+                with self.subTest(cmd="status", form=form):
+                    self.set_stub_state(rows=[self.row(f"project/ticket-loop/{role}", "leg00001", pid=5050, status="idle")])
+                    proc = self.run_peer(["status", form, "--root", str(self.root)])
+                    self.assertEqual(proc.returncode, 2, proc.stdout)
+                    self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+                    self.assertEqual(self.get_stub_calls(), [])
+            with self.subTest(cmd="ensure_and_stop", role=role):
+                run = f"reserved-{role}"
+                spec = self.write_spec(run, role)
+                self.set_stub_state(rows=[self.row(f"project/{run}/{role}", "leg00002", pid=5051, status="idle")])
+                for argv in (
+                    ["ensure", run, "--root", str(self.root), "--wait", "2"],
+                    ["stop", run, "--root", str(self.root)],
+                    ["stop", run, "--remove", "--root", str(self.root)],
+                ):
+                    proc = self.run_peer(argv)
+                    self.assertEqual(proc.returncode, 2, f"{argv}: {proc.stdout} {proc.stderr}")
+                    self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+                    self.assertEqual(self.get_stub_calls(), [])
+                    self.assertTrue(spec.is_file())
+        for role in ("leg", "legal", "thence"):
+            with self.subTest(allowed=role):
+                self.set_stub_state(rows=[])
+                proc = self.run_peer(["status", f"ticket-loop/{role}", "--root", str(self.root)])
+                self.assertEqual(proc.returncode, 4, proc.stderr)
+
 
 class TestRowShapesAndLiveness(PeerTestBase):
     def test_live_idle_and_busy_rows_are_reused(self) -> None:
