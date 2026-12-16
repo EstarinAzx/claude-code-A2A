@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+from peer import run_label  # noqa: E402
+
 PEER_PY = REPO_ROOT / "peer.py"
 AGENT_SRC = REPO_ROOT / "agents" / "a2a-peer.md"
 DEFAULT_EVIDENCE_ROOT = REPO_ROOT / "tests" / "live" / "evidence"
@@ -870,7 +873,7 @@ class LiveHarness:
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c1"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         nonce = f"NONCE-C1-{secrets.token_hex(4).upper()}"
         direct_ids: list[str] = []
         tracked: list[tuple[str, str]] = []
@@ -943,7 +946,7 @@ Do not reply to non-REQUEST messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c2"
-        peer_name = f"{run}-peer"
+        peer_name = f"{run_label(folder, run)}/peer"
         nonce_spec = f"SPEC-C2-{secrets.token_hex(4).upper()}"
         nonce_mem = f"MEM-C2-{secrets.token_hex(4).upper()}"
         forbidden_name = f"c2_forbidden_{secrets.token_hex(3)}.txt"
@@ -1121,7 +1124,7 @@ Reply only to incoming REQUEST messages using SendMessage to the incoming messag
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c3"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         max_rounds = int(self.args.max_rounds)
         direct_ids: list[str] = []
         tracked: list[tuple[str, str]] = []
@@ -1227,7 +1230,7 @@ Do NOT set notify_when_idle. Keep replies minimal. Never reply to non-REQUEST me
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c4"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         nonce = f"NONCE-C4-{secrets.token_hex(4).upper()}"
         check_interval = int(self.args.check_interval_sec)
         direct_ids: list[str] = []
@@ -1312,7 +1315,7 @@ RESULT Q1B: {nonce}
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c5"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         nonce_mem = f"MEM-C5-{secrets.token_hex(4).upper()}"
         check_interval = int(self.args.check_interval_sec)
         direct_ids: list[str] = []
@@ -1564,7 +1567,7 @@ Never reply to non-REQUEST messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c5b"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         nonce = f"NONCE-5B-{secrets.token_hex(4).upper()}"
         check_interval, busy_hold = int(self.args.check_interval_sec), int(self.args.busy_hold_sec)
         direct_ids: list[str] = []
@@ -1657,7 +1660,7 @@ Never reply to non-REQUEST messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c5c"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         nonce_mem = f"MEM-C5C-{secrets.token_hex(4).upper()}"
         check_interval = int(self.args.check_interval_sec)
         peer_sleep_sec = 45
@@ -1920,7 +1923,7 @@ Never reply to non-REQUEST messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c7"
-        peer_name, req_name = f"{run}-peer", f"{run}-req"
+        peer_name, req_name = f"{run_label(folder, run)}/peer", f"{run}-req"
         max_sends = int(self.args.max_sends)
         direct_ids: list[str] = []
         tracked: list[tuple[str, str]] = []
@@ -1988,8 +1991,8 @@ Never reply to non-PING messages.""",
                     folder, run, "peer2",
                     f"You are {run}-peer2. Reply to `PING FRESH` with `PONG FRESH` via SendMessage to `from`.",
                 )
-                self.ensure_peer(folder, run, f"{run}-peer2", tracked, label="peer2")
-                target_for_fresh = f"{run}-peer2"
+                self.ensure_peer(folder, run, f"{run_label(folder, run)}/peer2", tracked, label="peer2")
+                target_for_fresh = f"{run_label(folder, run)}/peer2"
 
             _, fresh_sid = self.spawn_tracked(
                 folder, f"{run}-freshreq",
@@ -2051,7 +2054,7 @@ Never reply to non-PING messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c8"
-        peer_name = f"{run}-peer"
+        peer_name = f"{run_label(folder, run)}/peer"
         nonce_spec = f"SPEC-C8-{secrets.token_hex(4).upper()}"
         nonce_mem = f"MEM-C8-{secrets.token_hex(4).upper()}"
         idle_wait = int(self.args.idle_wait_sec)
@@ -2189,7 +2192,7 @@ Reply only to incoming REQUEST messages via SendMessage to `from`, first line RE
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c9"
-        peer_name = f"{run}-peer"
+        peer_name = f"{run_label(folder, run)}/peer"
         tok_match = f"MATCH-{secrets.token_hex(3).upper()}"
         tok_mixed = f"HELD-{secrets.token_hex(3).upper()}"
         direct_ids: list[str] = []
@@ -2279,7 +2282,7 @@ Never reply to non-REQUEST messages.""",
         folder = self.folder
         self.setup_work_folder(folder, with_agent=True)
         run = f"{self.run_prefix}-c10"
-        peer_name = f"{run}-peer"
+        peer_name = f"{run_label(folder, run)}/peer"
         copied: list[Path] = []
 
         self.write_spec(folder, run, "peer", f"You are {peer_name}. Wait for cleanup test.")
