@@ -199,7 +199,9 @@ def leg_settles(run: Run, leg: int, did: str) -> None:
     add_history(run, leg=leg, session=own_session(run, leg), ended=time.time(), did=one_line(did) or "no note")
     known = {(e["leg"], e["session"]) for e in read_history(run)}
     for row, number in leg_rows(run, list_agents(run.root)):
-        if number >= leg or row.get("state") not in SETTLED:
+        # `state` is a model's judgement and can call a finished, idle leg "working"; "blocked" is asking the user.
+        resting = row.get("state") in SETTLED or (row.get("state"), row.get("status")) == ("working", "idle")
+        if number >= leg or not resting:
             continue
         session = str(row.get("sessionId"))
         if (number, session) not in known:

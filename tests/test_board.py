@@ -142,7 +142,9 @@ class TestLegSettles(BoardTestBase):
         p = "project/ticket-loop"
         keep = [
             self.leg_row(f"{p}/leg2", "k-stuck1", "blocked"),
-            self.leg_row(f"{p}/leg2", "k-loop01", "working"),
+            self.leg_row(f"{p}/leg2", "k-asking", "blocked", pid=7, status="idle"),
+            self.leg_row(f"{p}/leg2", "k-busy01", "working", pid=8, status="busy"),
+            self.leg_row(f"{p}/leg2", "k-start1", "working"),
             self.leg_row(f"{p}/leg4", "k-self01", "working", pid=9, status="busy"),
             self.leg_row(f"{p}/leg5", "k-next01", "done"),
             self.leg_row(f"{p}/leg1", "k-folder", cwd=self.other_cwd),
@@ -156,6 +158,7 @@ class TestLegSettles(BoardTestBase):
         gone = [
             self.leg_row(f"{p}/leg3", "g-done01"),
             self.leg_row(f"{p}/leg2", "g-fail01", "failed"),
+            self.leg_row(f"{p}/leg2", "g-idle01", "working", pid=6, status="idle"),  # finished, but judged "working"
             self.leg_row(f"{p}/leg1", "g-stop01", "stopped"),
             self.leg_row("renamed/ticket-loop/leg1", "g-label1"),  # the label is for people, not for matching
             self.leg_row(f"{p}/leg1", "g-tree01", cwd=worktree),
