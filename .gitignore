@@ -1,0 +1,9 @@
+# Local orchestration state (vibe, relay, settings): carries local paths and agent IDs, never published
+.claude/
+.context/
+
+# Live E2E test evidence (transcripts, snapshots, run logs)
+tests/live/evidence/
+
+__pycache__/
+*.pyc
