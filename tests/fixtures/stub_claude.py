@@ -76,6 +76,17 @@ def main() -> int:
             print(json.dumps(state.get("rows", [])))
         return 0
 
+    if argv[:1] == ["--bg"] and "--exec" in argv:
+        # A shell row as 2.1.348 lists it: a state, and neither pid nor status.
+        number = len(state.setdefault("rows", [])) + 1
+        state["rows"].append({
+            "id": f"exec{number:04d}", "sessionId": f"exec{number:04d}-sid", "name": argv[argv.index("--name") + 1],
+            "kind": "background", "cwd": os.getcwd(), "startedAt": 1797341418456, "state": "working",
+        })
+        save_state(state_file, state)
+        print(f"backgrounded \u00b7 exec{number:04d} \u00b7 {argv[argv.index('--name') + 1]}")
+        return 0
+
     if argv[:1] == ["--bg"]:
         spawns = state.get("spawn_plan", [])
         if not spawns:
