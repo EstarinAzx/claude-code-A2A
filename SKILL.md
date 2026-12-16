@@ -93,7 +93,7 @@ Otherwise, when woken without `RESULT Q<n>`, check `peer.py status <name> --root
 
 - **Resumable outcomes** (`user_stopped`, `max_legs`, `blocked`, `failed`, `halted`): run `peer.py stop <run> --root <root>` (no `--remove`). Stopped rows and specs remain so resuming keeps peer memory.
 - **Terminal outcomes** (`goal_complete` in relay, `fired` in vibe): run `peer.py stop <run> --root <root> --remove`.
-- **Reusing a run slug:** run `peer.py stop <run> --root <root> --remove` before you write the new run's specs, because it deletes every spec in the folder. If some may already be written for the new run (vibe writes relay's), sort them by relay's "New run" rule instead.
+- **Reusing a run slug:** run `peer.py stop <run> --root <root> --remove` before you write the new run's specs, because it deletes every spec in the folder. If new specs may already be there (vibe writes relay's), go file by file instead: a `session_id:` line marks a spec an earlier run used. For each of those, take the `id` from `peer.py status`, run `claude stop <id>` and `claude rm <id>`, and delete that file.
 
 ## Measured gotchas (Claude Code 2.1.347 and 2.1.348)
 
