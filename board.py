@@ -27,6 +27,7 @@ from peer import (
     EXIT_ERROR,
     EXIT_OK,
     EXIT_USAGE,
+    NAME_PART_RE,
     PeerError,
     list_agents,
     normalize_root,
@@ -51,15 +52,14 @@ QUIET_LIMIT = 12 * 3600  # seconds without a change after which the progress row
 LAST_NOTE_WAIT = 120  # relay marks the run stopped before its last leg leaves its note
 
 
-def state_path(root: Path, name: str) -> Path:
-    """Relay's state file for this run: docs/relay/ for new runs, .claude/relay/ for older ones."""
-    new = root / "docs" / "relay" / f"{name}.md"
-    old = root / ".claude" / "relay" / f"{name}.md"
-    if new.is_file() and old.is_file():
-        if read_fields(new).get("stop") == "true" and read_fields(old).get("stop") != "true":
-            return old
-        return new
-    return old if old.is_file() else new
+def state_path(root: Path, name: str) -> Path | None:
+    """Relay's state file for this run: docs/relay/ or .claude/relay/, whichever was written last."""
+    valid = [
+        p for p in (root / "docs" / "relay" / f"{name}.md", root / ".claude" / "relay" / f"{name}.md")
+        if "body" in read_fields(p)
+    ]
+    # max() keeps the first item on a tie, so docs/relay/ wins when mtimes match.
+    return max(valid, key=lambda p: p.stat().st_mtime_ns) if valid else None
 
 
 class Run:
@@ -67,21 +67,43 @@ class Run:
         self.root, self.name = root, name
         self.label = run_label(root, name)
         self.state_file = state_path(root, name)
-        self.history_file = self.state_file.parent / f"{name}.legs.jsonl"
-        self.specs = root / ".claude" / "peers" / name
+        self.history_file = self.state_file.parent / f"{name}.legs.jsonl" if self.state_file else None
 
 
-def read_fields(path: Path) -> dict[str, str]:
+def read_fields(path: Path | None) -> dict[str, str]:
     """A file's frontmatter, read loosely: a model writes these files, comments included."""
+    if path is None:
+        return {}
     try:
-        head = path.read_text(encoding="utf-8-sig", errors="replace").split("\n---", 1)[0]
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return {}
-    return {key: value.split(" #", 1)[0].strip() for key, value in re.findall(r"^(\w+):(.*)$", head, re.M)}
+    if not lines or lines[0].strip() != "---":
+        return {}
+    for i, line in enumerate(lines[1:], 1):
+        if line.strip() == "---":
+            head = "\n".join(lines[1:i])
+            return {key: value.split(" #", 1)[0].strip() for key, value in re.findall(r"^(\w+):(.*)$", head, re.M)}
+    return {}
+
+
+def peer_specs(run: Run, state: dict[str, str]) -> list[Path]:
+    """Spec files for this run: the folder named last in state's `peers:`, `<run>` if absent, or none for `null`."""
+    raw = state.get("peers")
+    if raw is None:
+        folder = run.name
+    else:
+        val = raw.strip("\"'").rstrip("/\\")
+        folder = val.replace("\\", "/").rsplit("/", 1)[-1]
+        if not val or val.lower() == "null" or not NAME_PART_RE.fullmatch(folder):
+            return []
+    return sorted((run.root / ".claude" / "peers" / folder).glob("*.md"))
 
 
 def read_history(run: Run) -> list[dict[str, Any]]:
-    """One entry per leg and session, in the order they started. For display only: nothing is decided from it."""
+    """One entry per leg and session, in the order they started."""
+    if run.history_file is None:
+        return []
     try:
         lines = run.history_file.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -100,6 +122,7 @@ def read_history(run: Run) -> list[dict[str, Any]]:
 
 
 def add_history(run: Run, **item: Any) -> None:
+    assert run.history_file is not None
     run.history_file.parent.mkdir(parents=True, exist_ok=True)
     with run.history_file.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -134,7 +157,7 @@ def describe(run: Run, legs_shown: int | None = None, state: dict[str, str] | No
     if number and not stopped:
         when = time.strftime("started %Y-%m-%d %H:%M", time.localtime(current["started"])) if current else "starting"
         items.append((f"leg{number}", when))
-    for spec in sorted(run.specs.glob("*.md")):
+    for spec in peer_specs(run, state):
         fields = read_fields(spec)
         tools = "read-only" if fields.get("agent") == "a2a-peer" else "full tools"
         items.append((spec.stem, f"{fields.get('model', '?')}, {tools}"))
@@ -164,7 +187,10 @@ def own_session(run: Run, leg: int) -> str:
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if session:
         return session
-    rows = [r for r, n in leg_rows(run, list_agents(run.root)) if n == leg and r.get("state") not in SETTLED]
+    rows = [
+        r for r, n in leg_rows(run, list_agents(run.root))
+        if n == leg and r.get("state") not in SETTLED and same_path(r.get("cwd"), run.root)
+    ]
     if len(rows) != 1:
         raise PeerError("CLAUDE_CODE_SESSION_ID is not set, and no single live row is this leg's", EXIT_ERROR)
     return str(rows[0].get("sessionId"))
@@ -179,11 +205,10 @@ def in_project(row: dict[str, Any], root: Path) -> bool:
 
 
 def leg_rows(run: Run, rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
-    """This run's legs in this project. A root reached through a junction can carry another prefix; worktrees need this run's label."""
+    """Rows named <any>/<run>/leg<n> in this project."""
     wanted = re.compile(rf"[^/]+/{re.escape(run.name)}/leg(\d+)")
     found = ((row, wanted.fullmatch(str(row.get("name")))) for row in rows if in_project(row, run.root))
-    own = run.label + "/"  # another run's root can be a worktree of this one
-    return [(row, int(m[1])) for row, m in found if m and (m[0].startswith(own) or same_path(row["cwd"], run.root))]
+    return [(row, int(m[1])) for row, m in found if m]
 
 
 def start_progress_row(run: Run, rows: list[dict[str, Any]]) -> None:
@@ -206,6 +231,7 @@ def start_progress_row(run: Run, rows: list[dict[str, Any]]) -> None:
 def leg_starts(run: Run, leg: int) -> None:
     history, session = read_history(run), own_session(run, leg)
     if leg == 1 and any(entry["leg"] > 1 or entry.get("over") for entry in history):  # a new run on a used name
+        assert run.history_file is not None
         run.history_file.unlink()
         history = []
     if not any((e["leg"], e["session"]) == (leg, session) and "did" not in e for e in history):
@@ -225,11 +251,8 @@ def leg_settles(run: Run, leg: int, did: str) -> None:
     for row, number in leg_rows(run, list_agents(run.root)):
         # `state` is a model's judgement and can call a finished, idle leg "working"; "blocked" is asking the user.
         resting = row.get("state") in SETTLED or (row.get("state"), row.get("status")) == ("working", "idle")
-        if number >= leg or not resting:
+        if number >= leg or not resting or (number, row.get("sessionId")) not in known:
             continue
-        session = str(row.get("sessionId"))
-        if (number, session) not in known:
-            add_history(run, leg=number, session=session, started=(row.get("startedAt") or 0) / 1000)
         proc = remove_peer_row(run.root, row_id(row))
         if proc.returncode != 0:
             print(f"{row.get('name')} stays listed: {one_line(proc.stderr or proc.stdout)}", file=sys.stderr)
@@ -253,16 +276,30 @@ def watch(run: Run) -> None:
     drawn: Any = None
     content: Any = None
     changed_at, stopped_at, missing = time.monotonic(), None, 0
+    state_sig: Any = None
+    state: dict[str, str] = {}
     restored = False
     sys.stdout.write("\x1b[?7l")
     try:
         while True:
-            state = read_fields(run.state_file)
-            missing = 0 if state else missing + 1
+            try:
+                st = run.state_file.stat() if run.state_file else None
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino) if st else None
+            except OSError:
+                sig = None
+            if sig != state_sig:
+                state = read_fields(run.state_file) if sig else {}
+                state_sig = sig if "body" in state else None
+            missing = 0 if "body" in state else missing + 1
             stopped = state.get("stop") == "true"
-            noted = any("did" in e for e in read_history(run)[-1:])
+            latest = max(
+                enumerate(read_history(run)),
+                key=lambda p: (p[1]["leg"], p[1].get("started", p[1].get("ended", 0)), p[0]),
+                default=None,
+            )
+            noted = latest is not None and "did" in latest[1]
             width, height = shutil.get_terminal_size((100, 30))
-            tree, summary = describe(run, legs_shown=(height - 12 - len(list(run.specs.glob("*.md")))) // 2, state=state)
+            tree, summary = describe(run, legs_shown=(height - 12 - len(peer_specs(run, state))) // 2, state=state)
             if (tree, summary) != content and not missing:
                 content, changed_at = (tree, summary), time.monotonic()
             tree, summary = content or (tree, summary)
@@ -308,9 +345,9 @@ def main(argv: list[str] | None = None) -> int:
         run = Run(normalize_root(args.root), args.run)
         if args.done is not None and args.leg is None:
             raise PeerError("--done needs --leg", EXIT_USAGE)
-        if args.leg is not None and not run.state_file.is_file():
+        if args.leg is not None and run.state_file is None:
             raise PeerError(f"no relay state file for {args.run!r} under {run.root}", EXIT_USAGE)
-        if not (run.state_file.is_file() or run.specs.is_dir()):
+        if run.state_file is None and not (run.root / ".claude" / "peers" / run.name).is_dir():
             raise PeerError(f"no run {args.run!r} under {run.root}", EXIT_USAGE)
         if args.watch:
             watch(run)

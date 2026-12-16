@@ -174,6 +174,25 @@ class TestLegStarts(BoardTestBase):
         self.assertEqual(self.board("--leg", "2", session=None).returncode, 0)
         self.assertEqual(self.history()[0]["session"], "leg20001-sid")
 
+    def test_without_session_id_ignores_worktree_rows(self) -> None:
+        tree = self.root / ".claude" / "worktrees" / "project"
+        tree.mkdir(parents=True)
+        self.set_stub_state(rows=[
+            self.leg_row("project/ticket-loop", "row00001", "working"),
+            self.leg_row("project/ticket-loop/leg2", "root0001", "working", pid=1, status="busy"),
+            self.leg_row("project/ticket-loop/leg2", "tree0001", "working", cwd=tree, pid=2, status="busy"),
+        ])
+        self.assertEqual(self.board("--leg", "2", session=None).returncode, 0)
+        self.assertEqual(self.history()[0]["session"], "root0001-sid")
+
+        self.history_file.unlink()
+        self.set_stub_state(rows=[
+            self.leg_row("project/ticket-loop/leg2", "tree0001", "working", cwd=tree, pid=2, status="busy"),
+        ])
+        proc = self.board("--leg", "2", session=None)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.history(), [])
+
     def test_a_listing_that_fails_still_records_the_leg_and_exits_1(self) -> None:
         self.stub_claude_bin = self.bin_dir / "no-such-claude"
         proc = self.board("--leg", "1")
@@ -230,6 +249,7 @@ class TestLegSettles(BoardTestBase):
             self.leg_row(f"{p}/leg1-notes", "k-name01"),
             self.leg_row(p, "k-row001", "working"),
             {**self.leg_row(f"{p}/leg1", "k-inter1"), "kind": "interactive"},
+            self.leg_row(f"{p}/leg1", "k-unk001"),  # never reported to this run
         ]
         gone = [
             self.leg_row(f"{p}/leg3", "g-done01"),
@@ -237,8 +257,14 @@ class TestLegSettles(BoardTestBase):
             self.leg_row(f"{p}/leg2", "g-idle01", "working", pid=6, status="idle"),  # finished, but judged "working"
             self.leg_row(f"{p}/leg1", "g-stop01", "stopped"),
             self.leg_row("renamed/ticket-loop/leg1", "g-label1"),  # root reached through a junction
-            self.leg_row(f"{p}/leg1", "g-tree01", cwd=worktree),
+            self.leg_row("renamed/ticket-loop/leg1", "g-tree01", cwd=worktree),
         ]
+        known_history = [
+            {"leg": int(r["name"].rsplit("leg", 1)[1]), "session": r["sessionId"], "started": 1}
+            for r in (*gone, *keep)
+            if r["id"] != "k-unk001" and "/leg" in r["name"] and r["name"].rsplit("leg", 1)[1].isdigit()
+        ]
+        self.write_history(*known_history)
         self.set_stub_state(rows=keep + gone)
         self.write_state(leg=5)
         proc = self.board("--leg", "4", "--done", "ticket 04")
@@ -256,12 +282,47 @@ class TestLegSettles(BoardTestBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.calls("rm"), [])
 
-    def test_a_leg_that_never_reported_is_recorded_before_its_row_goes(self) -> None:
+    def test_same_label_worktree_run_keeps_its_idle_leg(self) -> None:
+        tree = self.root / ".claude" / "worktrees" / "project"
+        self.write_state(path=tree / "docs" / "relay" / f"{RUN}.md", leg=2)
+        self.set_stub_state(rows=[
+            self.leg_row(f"project/{RUN}/leg2", "abcd1234", "working", cwd=tree, pid=5, status="idle"),
+        ])
+        self.write_state(leg=4)
+        proc = self.board("--leg", "4", "--done", "done", session="s4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls("rm"), [])
+        self.assertEqual([e["session"] for e in self.history()], ["s4"])
+
+    def test_old_runs_done_row_does_not_reappear_in_new_runs_history(self) -> None:
+        old_row = self.leg_row(f"project/{RUN}/leg2", "oldleg02", "done")
+        self.set_stub_state(rows=[self.leg_row(f"project/{RUN}", "row00001", "working"), old_row])
+        self.write_history(
+            {"leg": 1, "session": "old1", "started": 1, "ended": 2, "did": "old one"},
+            {"leg": 2, "session": "oldleg02-sid", "started": 3, "ended": 4, "did": "old two", "over": True},
+        )
+        self.write_state(leg=1)
+        self.assertEqual(self.board("--leg", "1", session="new1").returncode, 0)
+        self.write_state(leg=3)
+        self.assertEqual(self.board("--leg", "3", "--done", "new three", session="new3").returncode, 0)
+        self.assertEqual(self.calls("rm"), [])
+        self.assertEqual([(e["leg"], e["session"]) for e in self.history()], [(1, "new1"), (3, "new3")])
+
+    def test_pinned_peer_named_leg2_is_not_removed_by_done(self) -> None:
+        self.write_spec(RUN, "leg2", session_id="abcd1234-sid")
+        self.set_stub_state(rows=[self.leg_row(f"project/{RUN}/leg2", "abcd1234", "working", pid=5, status="idle")])
+        self.write_state(leg=4)
+        proc = self.board("--leg", "4", "--done", "done", session="s4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls("rm"), [])
+
+    def test_a_leg_that_never_reported_stays_listed_and_is_not_recorded(self) -> None:
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001")])
         self.write_state(leg=3)
         self.assertEqual(self.board("--leg", "2", "--done", "ticket 02").returncode, 0)
-        self.assertIn({"leg": 1, "session": "leg10001-sid", "started": 1797341418.456}, self.history())
-        self.assertIn("claude --resume leg10001-sid", self.board().stdout)
+        self.assertEqual(self.calls("rm"), [])
+        self.assertEqual([e["leg"] for e in self.history()], [2])
+        self.assertNotIn("leg10001-sid", self.board().stdout)
 
     def test_cleared_leg_keeps_its_recorded_start_time(self) -> None:
         self.write_history({"leg": 1, "session": "leg10001-sid", "started": 12345})
@@ -274,13 +335,15 @@ class TestLegSettles(BoardTestBase):
         self.assertEqual(leg1_entries, [{"leg": 1, "session": "leg10001-sid", "started": 12345}])
 
     def test_cleared_row_with_null_started_at_does_not_crash(self) -> None:
+        self.write_history({"leg": 1, "session": "leg10001-sid", "started": 1})
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001", startedAt=None)])
         self.write_state(leg=2)
         proc = self.board("--leg", "2", "--done", "ticket 02")
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertIn({"leg": 1, "session": "leg10001-sid", "started": 0.0}, self.history())
+        self.assertEqual(self.calls("rm"), [["rm", "leg10001"]])
 
     def test_refused_removal_keeps_the_row_and_is_reported(self) -> None:
+        self.write_history({"leg": 1, "session": "leg10001-sid", "started": 1})
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop/leg1", "leg10001")], rm_fail_ids=["leg10001"])
         proc = self.board("--leg", "2", "--done", "ticket 02")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -402,6 +465,34 @@ class TestPrintedTree(BoardTestBase):
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         self.assertIn("kept", proc.stdout)
 
+    def test_peers_field_selects_recorded_folder_or_none_for_null(self) -> None:
+        self.write_spec(f"relay-{RUN}", "advisor", model="haiku")
+        self.write_spec(RUN, "fallback", model="sonnet", agent="none")
+
+        with self.subTest("recorded peers folder"):
+            self.write_state(leg=2, peers=f".claude/peers/relay-{RUN}")
+            out = self.board().stdout
+            self.assertIn("advisor   haiku, read-only", out)
+            self.assertNotIn("fallback", out)
+
+        with self.subTest("explicit null hides specs"):
+            self.write_state(leg=2, peers="null")
+            out = self.board().stdout
+            self.assertNotIn("advisor", out)
+            self.assertNotIn("fallback", out)
+
+        with self.subTest("no peers line falls back to run name"):
+            self.write_state(leg=2)
+            out = self.board().stdout
+            self.assertIn("fallback  sonnet, full tools", out)
+            self.assertNotIn("advisor", out)
+
+        with self.subTest("invalid peers path shows none"):
+            self.write_state(leg=2, peers="../../etc")
+            out = self.board().stdout
+            self.assertNotIn("advisor", out)
+            self.assertNotIn("fallback", out)
+
 
 class TestRelayFolder(BoardTestBase):
     def test_run_in_docs_relay_folder(self) -> None:
@@ -422,31 +513,84 @@ class TestRelayFolder(BoardTestBase):
         self.assertTrue(self.history_file.is_file())
         self.assertFalse((self.root / "docs" / "relay").exists())
 
-    def test_both_folders_prefers_running_old_run_and_otherwise_docs_relay(self) -> None:
+    def test_both_folders_picks_most_recently_written_and_docs_relay_on_tie(self) -> None:
         new_state = self.root / "docs" / "relay" / f"{RUN}.md"
         new_history = self.root / "docs" / "relay" / f"{RUN}.legs.jsonl"
         self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
 
-        with self.subTest("old running, new stopped -> picks old"):
+        with self.subTest("newer old file wins"):
+            self.write_state(path=new_state, leg=1, stop="false")
+            self.write_state(path=self.state_file, leg=2, stop="true", stop_reason="blocked")
+            os.utime(new_state, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(self.state_file, ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
+            self.assertIn("blocked", self.board().stdout)
+
+        with self.subTest("newer docs file wins even if stopped while old is running"):
             self.write_state(path=self.state_file, leg=2, stop="false")
             self.write_state(path=new_state, leg=1, stop="true", stop_reason="goal_complete")
-            self.assertEqual(self.board("--leg", "2", session="old-run").returncode, 0)
-            self.assertTrue(self.history_file.is_file())
-            self.assertFalse(new_history.exists())
+            os.utime(self.state_file, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(new_state, ns=(1_700_000_200_000_000_000, 1_700_000_200_000_000_000))
+            self.assertIn("goal reached", self.board().stdout)
 
-        with self.subTest("both running -> picks docs/relay"):
+        with self.subTest("equal mtime prefers docs/relay"):
             self.history_file.unlink(missing_ok=True)
+            new_history.unlink(missing_ok=True)
             self.write_state(path=self.state_file, leg=2, stop="false")
             self.write_state(path=new_state, leg=1, stop="false")
-            self.assertEqual(self.board("--leg", "1", session="new-run").returncode, 0)
+            same = 1_700_000_300_000_000_000
+            os.utime(self.state_file, ns=(same, same))
+            os.utime(new_state, ns=(same, same))
+            self.assertEqual(self.board("--leg", "1", session="tie-run").returncode, 0)
             self.assertTrue(new_history.is_file())
             self.assertFalse(self.history_file.exists())
 
-        with self.subTest("both stopped -> picks docs/relay"):
-            new_history.unlink(missing_ok=True)
-            self.write_state(path=self.state_file, leg=2, stop="true", stop_reason="blocked")
-            self.write_state(path=new_state, leg=1, stop="true", stop_reason="goal_complete")
-            self.assertIn("goal reached", self.board().stdout)
+    def test_legacy_run_keeps_its_history_file_when_stopping_despite_older_docs_state(self) -> None:
+        new_state = self.root / "docs" / "relay" / f"{RUN}.md"
+        new_history = self.root / "docs" / "relay" / f"{RUN}.legs.jsonl"
+        self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+        self.write_state(path=new_state, leg=1, stop="true", stop_reason="goal_complete")
+        self.write_state(path=self.state_file, leg=4, stop="false")
+        os.utime(new_state, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        os.utime(self.state_file, ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
+        self.assertEqual(self.board("--leg", "4", session="s4").returncode, 0)
+        self.write_state(path=self.state_file, leg=4, stop="true", stop_reason="blocked")
+        os.utime(self.state_file, ns=(1_700_000_200_000_000_000, 1_700_000_200_000_000_000))
+        proc = self.board("--leg", "4", "--done", "closed", session="s4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.rstrip().splitlines()[-1], "blocked · 1 leg done · last: closed")
+        self.assertFalse(new_history.exists())
+        self.assertEqual(len(self.history()), 2)
+
+    def test_ordinary_markdown_is_not_a_state_file(self) -> None:
+        shutil.rmtree(self.relay_dir)
+        doc = self.root / "docs" / "relay" / f"{RUN}.md"
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        for label, body in (
+            ("plain heading", "# my brief\n"),
+            ("prose body line", "# my brief\nbody: fake\nstop: false\n"),
+            ("frontmatter without body", "---\ntitle: brief\n---\nbody: fake\n"),
+            ("unclosed frontmatter", "---\nbody: fake\n"),
+        ):
+            with self.subTest(case=label):
+                doc.write_text(body, encoding="utf-8")
+                self.set_stub_state(rows=[])
+                for args in ((), ("--leg", "1"), ("--leg", "1", "--done", "note")):
+                    proc = self.board(*args)
+                    self.assertEqual(proc.returncode, 2, f"{label} {args}: {proc.stdout}")
+                    self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+                self.assertFalse((doc.parent / f"{RUN}.legs.jsonl").exists())
+                self.assertEqual(self.get_stub_calls(), [])
+
+        with self.subTest("invalid docs file does not mask valid old state"):
+            doc.write_text("# my brief\n", encoding="utf-8")
+            self.write_state(path=self.state_file, leg=3)
+            os.utime(self.state_file, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(doc, ns=(1_700_000_500_000_000_000, 1_700_000_500_000_000_000))
+            self.set_stub_state(rows=[self.leg_row("project/ticket-loop", "row00001", "working")])
+            proc = self.board("--leg", "3", session="s3")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(self.history_file.is_file())
+            self.assertFalse((doc.parent / f"{RUN}.legs.jsonl").exists())
 
     def test_leg_and_done_without_state_file_exit_2_and_create_nothing(self) -> None:
         shutil.rmtree(self.relay_dir)
@@ -644,6 +788,48 @@ class TestWatch(BoardTestBase):
         out = ANSI_RE.sub("", self.finish(proc))
         self.assertIn("leg 2 · 1 done · last: one", out)
         self.assertNotIn("leg 1 ·", out)
+
+    def test_watch_waits_for_highest_legs_newest_session(self) -> None:
+        with self.subTest("late note from earlier leg does not end watch"):
+            self.write_state(leg=2, stop="true", stop_reason="blocked")
+            self.write_history(
+                {"leg": 2, "session": "s2", "started": 100},
+                {"leg": 1, "session": "s1", "ended": 105, "did": "previous"},
+            )
+            proc = self.start()
+            time.sleep(0.5)
+            self.assertIsNone(proc.poll(), "must not exit on earlier leg's note")
+            with self.history_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"leg": 2, "session": "s2", "ended": 120, "did": "blocked on key"}) + "\n")
+            out = ANSI_RE.sub("", self.finish(proc))
+            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 legs done · last: blocked on key")
+
+        with self.subTest("earlier session on same highest leg does not end watch"):
+            self.write_state(leg=2, stop="true", stop_reason="blocked")
+            self.write_history(
+                {"leg": 2, "session": "s2a", "started": 100, "ended": 120, "did": "first try"},
+                {"leg": 2, "session": "s2b", "started": 200},
+            )
+            proc = self.start()
+            time.sleep(0.5)
+            self.assertIsNone(proc.poll(), "must wait for newest session of highest leg")
+            with self.history_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"leg": 2, "session": "s2b", "ended": 240, "did": "second try"}) + "\n")
+            out = ANSI_RE.sub("", self.finish(proc))
+            self.assertEqual(out.rstrip().splitlines()[-1], "blocked · 2 legs done · last: second try")
+
+    def test_watch_line_budget_uses_recorded_peers_folder(self) -> None:
+        peers_dir = f"relay-{RUN}"
+        for role in ("advisor", "partner", "pressure", "worker"):
+            self.write_spec(peers_dir, role, model="haiku")
+        self.write_state(leg=14, stop="true", stop_reason="max_legs", peers=f".claude/peers/{peers_dir}")
+        self.write_history(*({"leg": i, "session": f"{i}" * 9, "started": 0, "ended": 60, "did": "ticket"} for i in range(1, 14)))
+        out = self.finish(self.start(LINES="24", COLUMNS="80"))
+        page = ANSI_RE.sub("", out).replace("\r\n", "\n").splitlines()
+        self.assertLess(len(page), 24, page)
+        text_page = "\n".join(page)
+        for role in ("advisor", "partner", "pressure", "worker"):
+            self.assertIn(role, text_page)
 
 
 if __name__ == "__main__":
