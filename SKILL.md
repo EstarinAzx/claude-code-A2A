@@ -32,7 +32,11 @@ Role instructions for the peer...
 
 Fields: `model` (`haiku`, `sonnet`, `opus`, `Neon`, etc.), `binary` (`claude` or `claude-wisp`), `agent` (`a2a-peer` for read-only or `none` for full tools), optional `effort` (`none` omits `--effort`), optional `extra_args` (only `--exact-context` is allowed). Frontmatter skips whole-line `#` comments only — omit inline `#` comments on value lines. `peer.py` pins `session_id:` into the frontmatter on first spawn so old leftover rows are never respawned.
 
-Always pass `--root <project_root>` on every `peer.py` call (relay legs in worktrees lack the gitignored `.claude/`). `peer.py` passes its own environment to `claude` unchanged, so run it from an already stripped environment.
+Always pass `--root <project_root>` on every `peer.py` call (relay legs in worktrees lack the gitignored `.claude/`). From a normal Claude Code session, run it as is. Only inside another host (Traycer, an MCP client) unset that host's variables first, in the same command, so peers start as plain CLI sessions. Keep an `ANTHROPIC_API_KEY` or `CLAUDE_CONFIG_DIR` you rely on:
+
+```bash
+for v in $(env | cut -d= -f1 | grep -E '^CLAUDE|TRAYCER|ANTHROPIC|^MCP'); do unset "$v"; done
+```
 
 | Command | Behavior | Exit codes (`peer.py` constants) |
 | --- | --- | --- |
@@ -47,11 +51,12 @@ On exit `5` (untrusted workspace), stop and ask the user to run `claude` interac
 ```text
 REQUEST Q<n>: <the ask; batch all questions whose inputs are settled>
 ...
-Reply with SendMessage to this message's "from"; first line RESULT Q<n>
+Reply with SendMessage to this message's "from"; start with RESULT Q<n>
 ```
 
 - **Only `REQUEST` messages receive replies.** Peers ignore notices, acknowledgements, and non-request messages to stop ping-pong.
-- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check in every kind of session (next `/loop` tick in relay; otherwise one-shot `CronCreate`, or `ScheduleWakeup` in a `--bg` session), re-armed while the request is open.
+- **Match a reply by its start, `RESULT Q<n>`.** The answer may follow on the same line; small models put it there even when told not to.
+- **One open `REQUEST` per peer.** Run `peer.py ensure` right before sending, pass `notify_when_idle: true` on `SendMessage`, and schedule one wake check in every kind of session (next `/loop` tick in relay; otherwise one-shot `CronCreate`, or `ScheduleWakeup` in a `--bg` session), re-armed while the request is open. Once `RESULT Q<n>` is in, cancel a cron check with `CronDelete`.
 
 ### Recovery ladder
 
@@ -88,18 +93,18 @@ Otherwise, when woken without `RESULT Q<n>`, check `peer.py status <name> --root
 
 - **Resumable outcomes** (`user_stopped`, `max_legs`, `blocked`, `failed`, `halted`): run `peer.py stop <run> --root <root>` (no `--remove`). Stopped rows and specs remain so resuming keeps peer memory.
 - **Terminal outcomes** (`goal_complete` in relay, `fired` in vibe): run `peer.py stop <run> --root <root> --remove`.
-- **Reusing a run slug:** run `peer.py stop <run> --root <root> --remove` before starting a new run on the same slug so old rows and specs are cleared first.
+- **Reusing a run slug:** run `peer.py stop <run> --root <root> --remove` before you write the new run's specs, because it deletes every spec in the folder. If some may already be written for the new run (vibe writes relay's), sort them by relay's "New run" rule instead.
 
-## Measured gotchas (Claude Code 2.1.347)
+## Measured gotchas (Claude Code 2.1.347 and 2.1.348)
 
 - **Scheduling in `--bg` sessions:** both `ScheduleWakeup` and one-shot `CronCreate` wake idle `--bg` sessions. `ScheduleWakeup` enforces a 60 s minimum and snaps to minute boundaries.
-- **Sending starts nothing:** `SendMessage` to a stopped or never-spawned peer fails with `No agent named '...' is reachable` or, when another session has a similar name, `No agent is named '...' exactly` plus that session's `[ref]`. Send only to the exact peer name, and always call `peer.py ensure` first. If you only have a peer's name, its row in `claude agents --json --all` shows its root as `cwd`; no row means no such peer, so ask the user for its root.
+- **Sending starts nothing:** `SendMessage` to a stopped or never-spawned peer fails with `No agent named '...' is reachable` or, when another session has a similar name, `No agent is named '...' exactly` plus that session's `[ref]`. Send only to the exact peer name, and always call `peer.py ensure` first. If you only have a peer's name, take its root from the `cwd` of the row in `claude agents --json --all` whose `name` equals it. A looser match also finds chats that only mention the peer, your own included. No equal row means no such peer: ask the user for its root.
 - **Idle stop (>70 min) and respawn enforcement:** idle `--bg` peers stop automatically (`pid` clears, `state: "done"`; verified at 72 min). `peer.py ensure` respawns them with conversation memory intact and `a2a-peer` read-only tool enforcement preserved (verified on both stop/respawn and 72-min idle respawn via post-respawn `api-request` `shapeHash` tool-list checks).
 - **Crash auto-restart:** hard-killing a `--bg` peer triggers the native supervisor to auto-restart it in ~12–14 s (keeping memory; verified by the restarted peer answering the original `REQUEST Q2` with its stored nonce after retrying the interrupted tool call). Always check `peer.py status` before treating a peer as dead.
 - **Dead-peer recovery (5c):** stopping a busy `--bg` peer with `peer.py stop` (`claude stop`) leaves it stopped without supervisor auto-restart (the interrupted in-flight request is dropped rather than auto-retried). The dead-peer recovery branch (`ScheduleWakeup` wake → `peer.py status` exit `4` → `peer.py ensure` `action: "respawned"` → single `REQUEST Q2B` → `RESULT Q2B` with stored memory) was verified live in check 5c: **89.1 s** from stop to `RESULT Q2B` (including the 60 s cron-aligned wake wait) and **11.7 s** from scheduled wake to `RESULT Q2B` (`ensure` respawn took ~2.1 s).
 - **Boot transcript entries:** a fresh spawn writes `permission-mode` at boot. A respawn keeps the original launch flags, writes no new `permission-mode`, and often writes nothing until its first message. So `ensure` can time out (exit `1`) on a respawned `claude-wisp` peer, which needs a new `api-request-route` (not tested live).
 - **Send pause cap:** no caller send pause occurred up to 200 sends (`req=200`, `peer=199`), and a fresh session can send immediately.
-- **Short IDs & env hygiene:** `claude stop`/`rm` require the 8-char row `id` (`peer.py` handles this). When spawning standalone CLI peers from nested hosts (Traycer/MCP), strip `^CLAUDE`, `TRAYCER`, `ANTHROPIC`, and `^MCP` env vars so `entrypoint` is `cli`.
+- **Short IDs:** `claude stop`/`rm` require the 8-char row `id` (`peer.py` handles this).
 
 ## Deferred-mailbox triggers (D9)
 
