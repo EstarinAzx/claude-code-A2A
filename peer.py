@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,21 @@ EXIT_USAGE = 2
 EXIT_WAITING = 3
 EXIT_MISSING = 4
 EXIT_UNTRUSTED = 5
+
+# Multi-error precedence: 5 (untrusted) > 2 (usage/spec) > 1 (error) > 3 (waiting) > 0 (ok).
+EXIT_SEVERITY = {
+    EXIT_UNTRUSTED: 4,
+    EXIT_USAGE: 3,
+    EXIT_ERROR: 2,
+    EXIT_WAITING: 1,
+    EXIT_OK: 0,
+}
+
+
+def worst_exit_code(codes: list[int]) -> int:
+    if not codes:
+        return EXIT_OK
+    return max(codes, key=lambda c: EXIT_SEVERITY.get(c, 0))
 
 NAME_PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 # Roles carry no "-", so "<run>-<role>" splits one way only: run "a" + role "b-c" can't collide with run "a-b" + role "c".
@@ -232,7 +249,8 @@ def parse_spec(run: str, spec_path: Path) -> PeerSpec:
 
 def write_spec_session_id(spec_path: Path, session_id: str) -> None:
     validate_safe_text(session_id, "session_id")
-    raw_text = spec_path.read_text(encoding="utf-8-sig")
+    with spec_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        raw_text = fh.read()
     newline = "\r\n" if "\r\n" in raw_text else "\n"
     lines = raw_text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -257,25 +275,68 @@ def write_spec_session_id(spec_path: Path, session_id: str) -> None:
 
     trailing_newline = raw_text.endswith(("\n", "\r"))
     updated = newline.join(lines) + (newline if trailing_newline else "")
-    spec_path.write_text(updated, encoding="utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(spec_path.parent),
+        prefix=f".{spec_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, spec_path)
+                break
+            except PermissionError as exc:
+                if attempt == 5:
+                    raise PeerError(
+                        f"Could not update spec {spec_path}: {exc}",
+                        EXIT_ERROR,
+                    ) from exc
+                time.sleep(0.1)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def resolve_binary(logical_name: str) -> str:
     if logical_name == "claude-wisp":
-        candidate = (
-            os.environ.get("A2A_CLAUDE_WISP_BIN")
-            or os.environ.get("A2A_CLAUDE_BIN")
-            or "claude-wisp"
-        )
+        override = os.environ.get("A2A_CLAUDE_WISP_BIN") or os.environ.get("A2A_CLAUDE_BIN")
+        candidate = override or "claude-wisp"
     else:
-        candidate = os.environ.get("A2A_CLAUDE_BIN") or "claude"
+        override = os.environ.get("A2A_CLAUDE_BIN")
+        candidate = override or "claude"
 
-    resolved = shutil.which(candidate)
+    prev = os.environ.get("NoDefaultCurrentDirectoryInExePath")
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+    try:
+        resolved = shutil.which(candidate)
+    finally:
+        if prev is None:
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+        else:
+            os.environ["NoDefaultCurrentDirectoryInExePath"] = prev
     if resolved:
         return resolved
-    if os.path.isfile(candidate):
+    if override and os.path.isfile(candidate):
         return os.path.abspath(candidate)
     raise PeerError(f"Could not resolve binary {candidate!r} for {logical_name!r}", EXIT_ERROR)
+
+
+def claude_timeout_seconds() -> float:
+    raw = os.environ.get("A2A_CLAUDE_TIMEOUT", "120")
+    try:
+        val = float(raw)
+    except ValueError:
+        return 120.0
+    if math.isfinite(val) and val > 0:
+        return val
+    return 120.0
 
 
 def run_claude(
@@ -287,16 +348,26 @@ def run_claude(
     cmd = [sys.executable, binary, *args] if binary.lower().endswith(".py") else [binary, *args]
     env = dict(os.environ)
     env["A2A_LOGICAL_BINARY"] = logical_name
-    return subprocess.run(
-        cmd,
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        check=False,
-    )
+    timeout = claude_timeout_seconds()
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        first_arg = args[0] if args else ""
+        raise PeerError(
+            f"claude {first_arg} timed out after {timeout:g} s",
+            EXIT_ERROR,
+        ) from exc
 
 
 def list_agents(root: Path) -> list[dict[str, Any]]:
@@ -590,7 +661,19 @@ def spawn_fresh_peer(
             EXIT_ERROR,
         )
 
-    info = wait_for_transcript_info(root, live_row, deadline, require_permission_mode=True)
+    info = wait_for_transcript_info(
+        root,
+        live_row,
+        deadline,
+        require_permission_mode=True,
+        require_route=spec.binary == "claude-wisp",
+    )
+    if spec.binary == "claude-wisp" and info.last_api_route_provider != EXPECTED_WISP_PROVIDER:
+        stop_peer_row(root, row_id(live_row))
+        raise PeerError(
+            f"not routed through the Bridge (provider {info.last_api_route_provider})",
+            EXIT_ERROR,
+        )
     mode = confirm_permission_mode(spec.name, info.last_permission_mode)
     return {
         "name": spec.name,
@@ -617,6 +700,13 @@ def ensure_spec(
     rows: list[dict[str, Any]],
     wait_seconds: float,
 ) -> list[dict[str, Any]]:
+    if spec.session_id:
+        for row in rows:
+            if row_matches_session_id(row, spec.session_id) and not same_path(row.get("cwd"), root):
+                raise PeerError(
+                    f"Peer {spec.name} session {spec.session_id} is in another cwd: {row.get('cwd')}",
+                    EXIT_USAGE,
+                )
     matched = matching_peer_rows(rows, spec.name, root)
     if spec.session_id:
         target_rows = [r for r in matched if row_matches_session_id(r, spec.session_id)]
@@ -670,13 +760,31 @@ def ensure_spec(
             )
 
         deadline = time.monotonic() + wait_seconds
-        info = wait_for_transcript_info(root, target, deadline, require_permission_mode=True)
+        info = wait_for_transcript_info(
+            root,
+            target,
+            deadline,
+            require_permission_mode=True,
+            require_route=spec.binary == "claude-wisp",
+        )
         if spec.agent == "a2a-peer" and info.tool_restrictions_lost:
             stop_peer_row(root, target_id)
             rm_proc = remove_peer_row(root, target_id)
             if rm_proc.returncode != 0:
                 detail = (rm_proc.stderr or rm_proc.stdout).strip()
                 raise PeerError(f"claude rm {target_id} failed: {detail}", EXIT_ERROR)
+            record = spawn_fresh_peer(
+                spec,
+                root,
+                collect_ids(matched),
+                wait_seconds,
+                action_label="replaced",
+            )
+            emitted.append(record)
+            return emitted
+
+        if spec.binary == "claude-wisp" and info.last_api_route_provider != EXPECTED_WISP_PROVIDER:
+            stop_peer_row(root, target_id)
             record = spawn_fresh_peer(
                 spec,
                 root,
@@ -776,7 +884,7 @@ def ensure_spec(
     return emitted
 
 
-def load_run_specs(run: str, root: Path) -> list[PeerSpec]:
+def load_run_specs(run: str, root: Path) -> tuple[list[PeerSpec], list[tuple[str, str, int]]]:
     validate_name_part(run, "run")
     run_dir = root / ".claude" / "peers" / run
     if not run_dir.is_dir():
@@ -784,15 +892,28 @@ def load_run_specs(run: str, root: Path) -> list[PeerSpec]:
     spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
     if not spec_paths:
         raise PeerError(f"No peer spec files found in {run_dir}", EXIT_USAGE)
-    specs = [parse_spec(run, p) for p in spec_paths]
-    for spec in specs:
-        if spec.agent == "a2a-peer" and not has_a2a_peer_agent(root):
-            raise PeerError(
-                f"Refusing to start or respawn {spec.name}: a2a-peer.md not found in "
-                f"{root / '.claude' / 'agents'} or {claude_home_dir() / 'agents'}",
-                EXIT_USAGE,
-            )
-    return specs
+    specs: list[PeerSpec] = []
+    errors: list[tuple[str, str, int]] = []
+    for p in spec_paths:
+        try:
+            spec = parse_spec(run, p)
+            if spec.agent == "a2a-peer" and not has_a2a_peer_agent(root):
+                raise PeerError(
+                    f"Refusing to start or respawn {spec.name}: a2a-peer.md not found in "
+                    f"{root / '.claude' / 'agents'} or {claude_home_dir() / 'agents'}",
+                    EXIT_USAGE,
+                )
+        except PeerError as exc:
+            errors.append((p.name, exc.message, exc.exit_code))
+            continue
+        except UnicodeDecodeError as exc:
+            errors.append((p.name, f"Spec {p} is not valid UTF-8: {exc}", EXIT_USAGE))
+            continue
+        except OSError as exc:
+            errors.append((p.name, f"Could not read spec {p}: {exc}", EXIT_ERROR))
+            continue
+        specs.append(spec)
+    return specs, errors
 
 
 def find_spec_for_name(name: str, root: Path) -> PeerSpec | None:
@@ -819,18 +940,49 @@ def find_spec_for_name(name: str, root: Path) -> PeerSpec | None:
 
 def cmd_ensure(args: argparse.Namespace) -> int:
     root = normalize_root(args.root)
-    if args.wait < 0:
-        raise PeerError("--wait must be non-negative", EXIT_USAGE)
-    specs = load_run_specs(args.run, root)
-    rows = list_agents(root)
-    for spec in specs:
-        records = ensure_spec(spec, root, rows, float(args.wait))
+    if not math.isfinite(args.wait) or args.wait < 0:
+        raise PeerError("--wait must be a finite non-negative number", EXIT_USAGE)
+    specs, spec_errors = load_run_specs(args.run, root)
+    exit_codes: list[int] = []
+    for label, message, code in spec_errors:
+        print(f"{label}: {message}", file=sys.stderr)
+        exit_codes.append(code)
+    if not specs:
+        return worst_exit_code(exit_codes)
+
+    try:
+        rows = list_agents(root)
+    except PeerError as exc:
+        print(exc.message, file=sys.stderr)
+        exit_codes.append(exc.exit_code)
+        return worst_exit_code(exit_codes)
+
+    for idx, spec in enumerate(specs):
+        try:
+            records = ensure_spec(spec, root, rows, float(args.wait))
+        except PeerError as exc:
+            print(f"{spec.name}: {exc.message}", file=sys.stderr)
+            exit_codes.append(exc.exit_code)
+            continue
+        except UnicodeDecodeError as exc:
+            print(f"{spec.name}: Invalid UTF-8: {exc}", file=sys.stderr)
+            exit_codes.append(EXIT_USAGE)
+            continue
+        except OSError as exc:
+            print(f"{spec.name}: OS error: {exc}", file=sys.stderr)
+            exit_codes.append(EXIT_ERROR)
+            continue
         for rec in records:
             print(json.dumps(rec))
         # Refresh agent list if more specs follow and we mutated state.
-        if len(specs) > 1 and any(r["action"] in ("spawned", "respawned", "replaced") for r in records):
-            rows = list_agents(root)
-    return EXIT_OK
+        if idx + 1 < len(specs) and any(r["action"] in ("spawned", "respawned", "replaced") for r in records):
+            try:
+                rows = list_agents(root)
+            except PeerError as exc:
+                print(exc.message, file=sys.stderr)
+                exit_codes.append(exc.exit_code)
+                return worst_exit_code(exit_codes)
+    return worst_exit_code(exit_codes)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -907,6 +1059,17 @@ def cmd_status(args: argparse.Namespace) -> int:
         mode = info.last_permission_mode
         if spec is not None and spec.agent == "a2a-peer" and info.tool_restrictions_lost:
             print(
+                json.dumps(
+                    {
+                        "name": args.name,
+                        "id": row_id(target),
+                        "pid": target["pid"],
+                        "status": status,
+                        "mode": mode,
+                    }
+                )
+            )
+            print(
                 f"Peer {args.name} lost tool restrictions and must be replaced",
                 file=sys.stderr,
             )
@@ -942,11 +1105,28 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())
     exact_names: set[str] = set()
+    exit_codes: list[int] = []
     for p in spec_paths:
-        validate_name_part(p.stem, "role")
+        try:
+            validate_name_part(p.stem, "role")
+        except PeerError as exc:
+            print(f"{p.name}: {exc.message}", file=sys.stderr)
+            exit_codes.append(exc.exit_code)
+            continue
         exact_names.add(f"{args.run}-{p.stem}")
 
-    rows = list_agents(root)
+    if not exact_names:
+        if args.remove and not exit_codes:
+            shutil.rmtree(run_dir)
+        return worst_exit_code(exit_codes)
+
+    try:
+        rows = list_agents(root)
+    except PeerError as exc:
+        print(exc.message, file=sys.stderr)
+        exit_codes.append(exc.exit_code)
+        return worst_exit_code(exit_codes)
+
     for row in rows:
         if row.get("kind", "background") != "background":
             continue
@@ -956,14 +1136,25 @@ def cmd_stop(args: argparse.Namespace) -> int:
         tid = row_id(row)
         was_live = row_has_pid(row)
         if was_live:
-            stop_peer_row(root, tid)
+            try:
+                stop_peer_row(root, tid)
+            except PeerError as exc:
+                print(f"{name}: {exc.message}", file=sys.stderr)
+                exit_codes.append(exc.exit_code)
+                continue
 
         if args.remove:
-            rm_proc = remove_peer_row(root, tid)
+            try:
+                rm_proc = remove_peer_row(root, tid)
+            except PeerError as exc:
+                print(f"{name}: {exc.message}", file=sys.stderr)
+                exit_codes.append(exc.exit_code)
+                continue
             if rm_proc.returncode != 0:
                 detail = (rm_proc.stderr or rm_proc.stdout).strip()
                 print(
-                    f"Warning: claude rm {tid} refused/failed: {detail}",
+                    f"Warning: claude rm {tid} refused/failed: {detail}; "
+                    f"row {tid} stays; once its worktree branch is pushed or deleted, run `claude rm {tid}`",
                     file=sys.stderr,
                 )
                 action = "rm_failed"
@@ -984,10 +1175,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
             )
         )
 
-    if args.remove:
+    if args.remove and not exit_codes:
         shutil.rmtree(run_dir)
 
-    return EXIT_OK
+    return worst_exit_code(exit_codes)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1034,6 +1225,12 @@ def main(argv: list[str] | None = None) -> int:
     except PeerError as exc:
         print(exc.message, file=sys.stderr)
         return exc.exit_code
+    except UnicodeDecodeError as exc:
+        print(f"Invalid UTF-8: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except OSError as exc:
+        print(f"OS error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":

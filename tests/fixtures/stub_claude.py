@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,8 @@ def record_call(state_dir: Path, argv: list[str]) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     state_dir = Path(os.environ["A2A_STUB_STATE_DIR"])
     state_file = state_dir / "state.json"
     argv = sys.argv[1:]
@@ -61,6 +64,9 @@ def main() -> int:
     state = load_state(state_file)
 
     if argv[:1] == ["agents"]:
+        sleep_s = float(state.get("agents_sleep", 0) or 0)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
         queue = state.get("agents_queue")
         if queue:
             rows = queue.pop(0)
@@ -144,6 +150,9 @@ def main() -> int:
 
     if argv[:1] == ["stop"] and len(argv) >= 2:
         target_id = argv[1]
+        if target_id in state.get("stop_fail_ids", []):
+            print(f"Cannot stop {target_id}: stub stop failure", file=sys.stderr)
+            return 1
         for row in state.get("rows", []):
             if target_id in (row.get("id"), row.get("sessionId")):
                 row.pop("pid", None)

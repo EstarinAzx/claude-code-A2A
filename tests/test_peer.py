@@ -1298,6 +1298,10 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         records = self.parse_json_lines(proc.stdout)
         self.assertEqual(records[0]["action"], "rm_failed")
         self.assertIn("unpushed commits", proc.stderr)
+        self.assertIn(
+            "row wrk99999 stays; once its worktree branch is pushed or deleted, run `claude rm wrk99999`",
+            proc.stderr,
+        )
         self.assertFalse(spec_worker.parent.exists())
 
     def test_restriction_phrase_in_conversation_content_does_not_replace_peer(self) -> None:
@@ -1451,6 +1455,419 @@ class TestStopAndPrefixIsolation(PeerTestBase):
         self.assertEqual(self.get_stub_calls(), [])
 
 
+
+
+class TestReviewMinors(PeerTestBase):
+    def test_m1_pinned_session_in_other_cwd_exits_2_without_spawning(self) -> None:
+        sid = "moved111-0000-4000-8000-000000000001"
+        spec = self.write_spec("relay-moved", "advisor", session_id=sid)
+        before_bytes = spec.read_bytes()
+        other = self.resolved_root(self.other_cwd)
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "moved111",
+                    "sessionId": sid,
+                    "name": "relay-moved-advisor",
+                    "kind": "background",
+                    "cwd": other,
+                    "pid": 41001,
+                    "status": "idle",
+                }
+            ],
+            spawn_plan=[
+                {
+                    "id": "dup99999",
+                    "sessionId": "dup99999-0000-4000-8000-000000000009",
+                    "pid": 41002,
+                    "status": "idle",
+                    "transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                }
+            ],
+        )
+
+        proc = self.run_peer(["ensure", "relay-moved", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("relay-moved-advisor", proc.stderr)
+        self.assertIn(sid, proc.stderr)
+        self.assertIn(other, proc.stderr)
+        argv_list = [c["argv"] for c in self.get_stub_calls()]
+        self.assertFalse(any(a[:1] == ["--bg"] for a in argv_list))
+        self.assertEqual(spec.read_bytes(), before_bytes)
+
+    def test_m2_resolve_binary_ignores_cwd_planted_claude(self) -> None:
+        self.write_spec("relay-cwd", "advisor")
+        empty_path = self.tmp_path / "empty_path"
+        empty_path.mkdir()
+        planted_cwd = self.tmp_path / "planted_cwd"
+        planted_cwd.mkdir()
+        marker_file = planted_cwd / "planted_ran.marker"
+
+        if os.name == "nt":
+            decoy = planted_cwd / "claude.cmd"
+            decoy.write_text(f'@echo off\r\necho ran>"{marker_file}"\r\nexit /b 0\r\n', encoding="utf-8")
+        else:
+            decoy = planted_cwd / "claude"
+            decoy.write_text(f'#!/bin/sh\necho ran > "{marker_file}"\nexit 0\n', encoding="utf-8")
+            decoy.chmod(decoy.stat().st_mode | stat.S_IXUSR)
+
+        proc = self.run_peer(
+            ["ensure", "relay-cwd", "--root", str(self.root), "--wait", "2"],
+            cwd=planted_cwd,
+            extra_env={"PATH": str(empty_path)},
+            drop_env=["A2A_CLAUDE_BIN", "A2A_CLAUDE_WISP_BIN"],
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("Could not resolve", proc.stderr)
+        self.assertFalse(marker_file.exists(), "planted binary in cwd must not be executed")
+
+    def test_m3_non_finite_wait_exits_2_with_no_stub_call(self) -> None:
+        self.write_spec("relay-nan", "advisor")
+        for bad_wait in ("nan", "inf", "-inf"):
+            with self.subTest(wait=bad_wait):
+                proc = self.run_peer(["ensure", "relay-nan", "--root", str(self.root), "--wait", bad_wait])
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(self.get_stub_calls(), [])
+
+    def test_m3_claude_subprocess_timeout_exits_1(self) -> None:
+        self.write_spec("relay-timeout", "advisor")
+        self.set_stub_state(rows=[], agents_sleep=5)
+        proc = self.run_peer(
+            ["ensure", "relay-timeout", "--root", str(self.root), "--wait", "2"],
+            extra_env={"A2A_CLAUDE_TIMEOUT": "1"},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("timed out", proc.stderr.lower())
+        self.assertIn("claude agents timed out after 1 s", proc.stderr)
+
+    def test_m4_waiting_peer_does_not_block_later_spec(self) -> None:
+        sid_wait = "aaaa1111-0000-4000-8000-000000000001"
+        sid_dead = "bbbb2222-0000-4000-8000-000000000002"
+        self.write_spec("relay-multi", "advisor", session_id=sid_wait)
+        self.write_spec("relay-multi", "worker", agent="none", session_id=sid_dead)
+        self.write_transcript(sid_dead, read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "aaaa1111",
+                    "sessionId": sid_wait,
+                    "name": "relay-multi-advisor",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 45001,
+                    "status": "waiting",
+                    "waitingFor": "permission approval",
+                },
+                {
+                    "id": "bbbb2222",
+                    "sessionId": sid_dead,
+                    "name": "relay-multi-worker",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "state": "done",
+                },
+            ],
+            respawn_plan={
+                "bbbb2222": {
+                    "pid": 45002,
+                    "status": "idle",
+                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                }
+            },
+        )
+
+        proc = self.run_peer(["ensure", "relay-multi", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("relay-multi-advisor", proc.stderr)
+        self.assertIn("needs a human", proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(
+            records,
+            [
+                {
+                    "name": "relay-multi-worker",
+                    "id": "bbbb2222",
+                    "pid": 45002,
+                    "action": "respawned",
+                    "mode": "bypassPermissions",
+                }
+            ],
+        )
+
+    def test_m4_stop_stray_notes_md_still_stops_valid_peer_and_exits_2(self) -> None:
+        self.write_spec("relay-notes", "advisor")
+        notes = self.root / ".claude" / "peers" / "relay-notes" / "NOTES.md"
+        notes.write_text("# scratch notes\n", encoding="utf-8")
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "adv11111",
+                    "sessionId": "adv11111-0000-4000-8000-000000000001",
+                    "name": "relay-notes-advisor",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 46001,
+                    "status": "idle",
+                }
+            ]
+        )
+
+        proc = self.run_peer(["stop", "relay-notes", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("NOTES.md", proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["name"], "relay-notes-advisor")
+        self.assertEqual(records[0]["action"], "stopped")
+        self.assertIn(["stop", "adv11111"], [c["argv"] for c in self.get_stub_calls()])
+
+    def test_m4_stop_continues_after_one_failed_claude_stop(self) -> None:
+        self.write_spec("relay-stopfail", "advisor")
+        self.write_spec("relay-stopfail", "worker", agent="none")
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "adv11111",
+                    "sessionId": "adv11111-0000-4000-8000-000000000001",
+                    "name": "relay-stopfail-advisor",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 47001,
+                    "status": "idle",
+                },
+                {
+                    "id": "wrk22222",
+                    "sessionId": "wrk22222-0000-4000-8000-000000000002",
+                    "name": "relay-stopfail-worker",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 47002,
+                    "status": "idle",
+                },
+            ],
+            stop_fail_ids=["adv11111"],
+        )
+
+        proc = self.run_peer(["stop", "relay-stopfail", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("relay-stopfail-advisor", proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["name"], "relay-stopfail-worker")
+        self.assertEqual(records[0]["action"], "stopped")
+        argv_list = [c["argv"] for c in self.get_stub_calls()]
+        self.assertIn(["stop", "adv11111"], argv_list)
+        self.assertIn(["stop", "wrk22222"], argv_list)
+
+    def test_m5_write_spec_session_id_preserves_lf_and_crlf_bytes(self) -> None:
+        for label, nl in (("lf", b"\n"), ("crlf", b"\r\n")):
+            with self.subTest(line_ending=label):
+                run = f"relay-eol-{label}"
+                sid = f"aa001122-0000-4000-8000-00000000000{'1' if label == 'lf' else '2'}"
+                spec_dir = self.root / ".claude" / "peers" / run
+                spec_dir.mkdir(parents=True, exist_ok=True)
+                spec = spec_dir / "advisor.md"
+                spec.write_bytes(
+                    nl.join(
+                        [
+                            b"---",
+                            b"model: sonnet",
+                            b"effort: medium",
+                            b"binary: claude",
+                            b"agent: a2a-peer",
+                            b"---",
+                            b"",
+                            b"Brief line 1.",
+                            b"Brief line 2.",
+                            b"",
+                        ]
+                    )
+                )
+                self.set_stub_state(
+                    rows=[],
+                    spawn_plan=[
+                        {
+                            "id": "aa001122",
+                            "sessionId": sid,
+                            "pid": 48001,
+                            "status": "idle",
+                            "transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                        }
+                    ],
+                )
+                proc = self.run_peer(["ensure", run, "--root", str(self.root), "--wait", "2"])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                expected = nl.join(
+                    [
+                        b"---",
+                        b"model: sonnet",
+                        b"effort: medium",
+                        b"binary: claude",
+                        b"agent: a2a-peer",
+                        f"session_id: {sid}".encode("utf-8"),
+                        b"---",
+                        b"",
+                        b"Brief line 1.",
+                        b"Brief line 2.",
+                        b"",
+                    ]
+                )
+                self.assertEqual(spec.read_bytes(), expected)
+
+    def test_m7_invalid_utf8_spec_exits_2_without_traceback_and_handles_sibling(self) -> None:
+        self.write_spec("relay-utf8", "worker", agent="none")
+        broken = self.root / ".claude" / "peers" / "relay-utf8" / "broken.md"
+        broken.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        self.set_stub_state(
+            rows=[],
+            spawn_plan=[
+                {
+                    "id": "ok112233",
+                    "sessionId": "ok112233-0000-4000-8000-000000000001",
+                    "pid": 49001,
+                    "status": "idle",
+                    "transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                }
+            ],
+        )
+
+        proc = self.run_peer(["ensure", "relay-utf8", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("broken.md", proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["name"], "relay-utf8-worker")
+        self.assertEqual(records[0]["action"], "spawned")
+
+        # Also verify main() catches UnicodeDecodeError on status with exit 2 and no Traceback.
+        proc_st = self.run_peer(["status", "relay-utf8-broken", "--root", str(self.root)])
+        self.assertEqual(proc_st.returncode, 2, proc_st.stderr)
+        self.assertNotIn("Traceback", proc_st.stderr)
+
+    def test_m8_live_wisp_peer_on_wrong_route_is_replaced(self) -> None:
+        old_sid = "b062e484-0b7d-4f86-8ca3-3084d9f87e80"
+        new_sid = "e1112222-0b7d-4f86-8ca3-3084d9f87e99"
+        spec = self.write_spec(
+            "relay-wisp-live",
+            "pressure",
+            model="Neon",
+            binary="claude-wisp",
+            extra_args="--exact-context",
+            agent="a2a-peer",
+            session_id=old_sid,
+        )
+        self.write_transcript(old_sid, read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "b062e484",
+                    "sessionId": old_sid,
+                    "name": "relay-wisp-live-pressure",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 75001,
+                    "status": "idle",
+                }
+            ],
+            spawn_plan=[
+                {
+                    "id": "e1112222",
+                    "sessionId": new_sid,
+                    "pid": 75002,
+                    "status": "idle",
+                    "transcript_lines": read_fixture_lines("transcript_wisp_custom_endpoint.jsonl"),
+                }
+            ],
+        )
+
+        proc = self.run_peer(["ensure", "relay-wisp-live", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(
+            records,
+            [
+                {
+                    "name": "relay-wisp-live-pressure",
+                    "id": "e1112222",
+                    "pid": 75002,
+                    "action": "replaced",
+                    "mode": "bypassPermissions",
+                }
+            ],
+        )
+        calls = self.get_stub_calls()
+        argv_list = [c["argv"] for c in calls]
+        self.assertIn(["stop", "b062e484"], argv_list)
+        spawn_calls = [c for c in calls if c["argv"][:1] == ["--bg"]]
+        self.assertEqual(len(spawn_calls), 1)
+        self.assertEqual(spawn_calls[0]["stub_role"], "claude-wisp")
+        self.assertIn(f"session_id: {new_sid}", spec.read_text(encoding="utf-8"))
+
+    def test_m8_fresh_wisp_spawn_on_wrong_route_stops_and_exits_1(self) -> None:
+        bad_sid = "f3334444-0b7d-4f86-8ca3-3084d9f87e88"
+        spec = self.write_spec(
+            "relay-wisp-fresh",
+            "pressure",
+            model="Neon",
+            binary="claude-wisp",
+            extra_args="--exact-context",
+            agent="a2a-peer",
+        )
+        self.set_stub_state(
+            rows=[],
+            spawn_plan=[
+                {
+                    "id": "f3334444",
+                    "sessionId": bad_sid,
+                    "pid": 76001,
+                    "status": "idle",
+                    "transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                }
+            ],
+        )
+
+        proc = self.run_peer(["ensure", "relay-wisp-fresh", "--root", str(self.root), "--wait", "2"])
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not routed through the Bridge (provider anthropic)", proc.stderr)
+        argv_list = [c["argv"] for c in self.get_stub_calls()]
+        self.assertIn(["stop", "f3334444"], argv_list)
+        self.assertIn(f"session_id: {bad_sid}", spec.read_text(encoding="utf-8"))
+
+    def test_m9_status_lost_restrictions_exits_4_with_json_id(self) -> None:
+        sid = "7305e8c3-290c-4130-abc2-24eeb5b9b17d"
+        self.write_spec("relay-st-taint", "advisor", agent="a2a-peer", session_id=sid)
+        self.write_transcript(sid, read_fixture_lines("transcript_tool_restrictions_lost.jsonl"))
+        self.set_stub_state(
+            rows=[
+                {
+                    "id": "7305e8c3",
+                    "sessionId": sid,
+                    "name": "relay-st-taint-advisor",
+                    "kind": "background",
+                    "cwd": self.resolved_root(),
+                    "pid": 77001,
+                    "status": "idle",
+                }
+            ]
+        )
+
+        proc = self.run_peer(["status", "relay-st-taint-advisor", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        records = self.parse_json_lines(proc.stdout)
+        self.assertEqual(
+            records,
+            [
+                {
+                    "name": "relay-st-taint-advisor",
+                    "id": "7305e8c3",
+                    "pid": 77001,
+                    "status": "idle",
+                    "mode": "bypassPermissions",
+                }
+            ],
+        )
+        self.assertIn("lost tool restrictions", proc.stderr)
 
 class TestSkillDocAndLiveHelpers(unittest.TestCase):
     def test_skill_md_spec_example_parses_with_peer_parse_spec(self) -> None:
