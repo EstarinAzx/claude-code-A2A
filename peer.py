@@ -93,6 +93,8 @@ def normalize_root(root_arg: str) -> Path:
     validate_safe_text(root_arg, "--root")
     resolved = Path(os.path.realpath(os.path.abspath(root_arg)))
     validate_safe_text(str(resolved), "--root")
+    if not resolved.is_dir():
+        raise PeerError(f"--root {resolved} is not a directory", EXIT_USAGE)
     return resolved
 
 
@@ -371,8 +373,11 @@ class TranscriptInfo:
     tool_restrictions_lost: bool
 
 
-def inspect_transcript(transcript_path: Path) -> TranscriptInfo:
-    raw = transcript_path.read_text(encoding="utf-8", errors="replace")
+def inspect_transcript(transcript_path: Path, start_offset: int = 0) -> TranscriptInfo:
+    data = transcript_path.read_bytes()
+    if start_offset > len(data):  # replaced rather than appended: judge the whole file
+        start_offset = 0
+    raw = data[start_offset:].decode("utf-8", errors="replace")
     tool_restrictions_lost = False
     last_permission_mode: str | None = None
     last_api_route_provider: str | None = None
@@ -426,15 +431,21 @@ def wait_for_transcript_info(
     row: dict[str, Any],
     deadline: float,
     require_permission_mode: bool = True,
+    since: tuple[Path, int] | None = None,
+    require_route: bool = False,
 ) -> TranscriptInfo:
     interval = poll_interval_seconds()
     last_info: TranscriptInfo | None = None
     while True:
         transcript = find_transcript(root, row)
         if transcript is not None:
-            info = inspect_transcript(transcript)
+            # `since` = (transcript, size) taken before a respawn: only entries written after it count.
+            offset = since[1] if since is not None and transcript == since[0] else 0
+            info = inspect_transcript(transcript, offset)
             last_info = info
-            if not require_permission_mode or info.last_permission_mode is not None:
+            if (not require_permission_mode or info.last_permission_mode is not None) and (
+                not require_route or info.last_api_route_provider is not None
+            ):
                 return info
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -443,8 +454,9 @@ def wait_for_transcript_info(
 
     if last_info is not None and not require_permission_mode:
         return last_info
+    needed = "permission-mode and api-request-route entries" if require_route else "permission-mode entry"
     raise PeerError(
-        f"Timed out waiting for permission-mode entry in transcript for {row.get('name') or row_id(row)}",
+        f"Timed out waiting for {needed} in transcript for {row.get('name') or row_id(row)}",
         EXIT_ERROR,
     )
 
@@ -688,6 +700,9 @@ def ensure_spec(
         return emitted
 
     # Target exists without a pid (done, stopped, blocked, failed, etc.) -> respawn.
+    # The safety checks below judge only what the respawned session writes, not the old session's entries.
+    before = find_transcript(root, target)
+    since = (before, before.stat().st_size) if before is not None else None
     respawn_proc = run_claude("claude", ["respawn", target_id], root)
     if respawn_proc.returncode != 0:
         detail = (respawn_proc.stderr or respawn_proc.stdout).strip()
@@ -711,7 +726,14 @@ def ensure_spec(
             EXIT_ERROR,
         )
 
-    info = wait_for_transcript_info(root, respawned_row, deadline, require_permission_mode=True)
+    info = wait_for_transcript_info(
+        root,
+        respawned_row,
+        deadline,
+        require_permission_mode=True,
+        since=since,
+        require_route=spec.binary == "claude-wisp",
+    )
 
     if spec.agent == "a2a-peer" and info.tool_restrictions_lost:
         stop_peer_row(root, respawned_id)
@@ -914,6 +936,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     validate_name_part(args.run, "run")
     run_dir = root / ".claude" / "peers" / args.run
     if not run_dir.is_dir():
+        # Idempotent: callers stop again after --remove. Say so, so a mistyped run isn't mistaken for a stop.
+        print(f"no peers folder for run {args.run!r} under {root}; nothing to stop", file=sys.stderr)
         return EXIT_OK
 
     spec_paths = sorted(p for p in run_dir.glob("*.md") if p.is_file())

@@ -474,7 +474,11 @@ class TestRowShapesAndLiveness(PeerTestBase):
                             "state": state_name,
                         }
                     ],
-                    respawn_plan={"546015dc": {"pid": 44001, "status": "idle"}},
+                    respawn_plan={"546015dc": {
+                        "pid": 44001,
+                        "status": "idle",
+                        "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+                    }},
                 )
 
                 proc = self.run_peer(["ensure", "relay-dead", "--root", str(self.root), "--wait", "2"])
@@ -520,6 +524,7 @@ class TestRowShapesAndLiveness(PeerTestBase):
                     "pid": 23824,
                     "status": "idle",
                     "agents_queue": [[pid_without_status_row]],
+                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
                 }
             },
         )
@@ -780,7 +785,11 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                     "state": "done",
                 }
             ],
-            respawn_plan={"b062e484": {"pid": 71001, "status": "idle"}},
+            respawn_plan={"b062e484": {
+                "pid": 71001,
+                "status": "idle",
+                "append_transcript_lines": read_fixture_lines("transcript_wisp_custom_endpoint.jsonl"),
+            }},
         )
 
         proc = self.run_peer(["ensure", "relay-wisp-ok", "--root", str(self.root), "--wait", "2"])
@@ -827,7 +836,12 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                     "state": "done",
                 }
             ],
-            respawn_plan={"b062e484": {"pid": 72001, "status": "idle"}},
+            # The respawned session boots off the bridge: a fresh permission-mode entry and an anthropic route.
+            respawn_plan={"b062e484": {
+                "pid": 72001,
+                "status": "idle",
+                "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl"),
+            }},
             spawn_plan=[
                 {
                     "id": "d099e111",
@@ -989,7 +1003,8 @@ class TestWispRouteAndAgentFailClosed(PeerTestBase):
                 "7305e8c3": {
                     "pid": 74501,
                     "status": "idle",
-                    "append_transcript_lines": [
+                    # A real respawn writes its own boot permission-mode entry before the warning.
+                    "append_transcript_lines": read_fixture_lines("transcript_bypass_anthropic.jsonl")[:1] + [
                         json.dumps(
                             {
                                 "type": "system",
@@ -1364,6 +1379,76 @@ class TestStopAndPrefixIsolation(PeerTestBase):
                 self.assertEqual(proc.returncode, 2, proc.stdout)
                 self.assertEqual(self.get_stub_calls(), [])
         self.assertTrue((self.root / ".claude" / "peers" / "a-b" / "c.md").exists())
+
+    def test_respawn_ignores_transcript_entries_from_before_the_respawn(self) -> None:
+        # Review M4: a respawn that writes no fresh boot entries must not pass on the old session's entries.
+        sid = "546015dc-d172-4648-b8bb-9617cfe316c8"
+        self.write_spec("relay-stale", "advisor", session_id=sid)
+        self.write_transcript(sid, read_fixture_lines("transcript_bypass_anthropic.jsonl"))
+        self.set_stub_state(
+            rows=[{
+                "id": "546015dc",
+                "sessionId": sid,
+                "name": "relay-stale-advisor",
+                "kind": "background",
+                "cwd": self.resolved_root(),
+                "state": "done",
+            }],
+            respawn_plan={"546015dc": {"pid": 44001, "status": "idle"}},
+        )
+        proc = self.run_peer(["ensure", "relay-stale", "--root", str(self.root), "--wait", "1"])
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("Timed out", proc.stderr)
+        self.assertNotIn("respawned", proc.stdout)
+
+    def test_wisp_respawn_requires_a_fresh_route_entry(self) -> None:
+        # Review M4: the old customEndpoint route must not vouch for a respawn whose own route isn't written yet.
+        sid = "b062e484-0b7d-4f86-8ca3-3084d9f87e80"
+        self.write_spec(
+            "relay-wisp-stale",
+            "pressure",
+            model="Neon",
+            binary="claude-wisp",
+            extra_args="--exact-context",
+            agent="a2a-peer",
+            session_id=sid,
+        )
+        self.write_transcript(sid, read_fixture_lines("transcript_wisp_custom_endpoint.jsonl"))
+        self.set_stub_state(
+            rows=[{
+                "id": "b062e484",
+                "sessionId": sid,
+                "name": "relay-wisp-stale-pressure",
+                "kind": "background",
+                "cwd": self.resolved_root(),
+                "state": "done",
+            }],
+            respawn_plan={"b062e484": {
+                "pid": 71001,
+                "status": "idle",
+                "append_transcript_lines": read_fixture_lines("transcript_wisp_custom_endpoint.jsonl")[:1],
+            }},
+        )
+        proc = self.run_peer(["ensure", "relay-wisp-stale", "--root", str(self.root), "--wait", "1"])
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("Timed out", proc.stderr)
+        self.assertNotIn("respawned", proc.stdout)
+
+    def test_bad_root_exits_2_and_missing_run_folder_says_nothing_to_stop(self) -> None:
+        # Review M5: a wrong --root must not look like a successful stop while bypass peers keep running.
+        missing_root = str(self.tmp_path / "no-such-project")
+        for cmd in (["stop", "relay-x"], ["status", "relay-x-advisor"], ["ensure", "relay-x"]):
+            with self.subTest(cmd=cmd):
+                proc = self.run_peer([*cmd, "--root", missing_root])
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self.get_stub_calls(), [])
+
+        # Stop stays idempotent for a run with no peers folder, but says so.
+        proc = self.run_peer(["stop", "relay-never-used", "--root", str(self.root)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("nothing to stop", proc.stderr)
+        self.assertEqual(self.get_stub_calls(), [])
 
 
 
